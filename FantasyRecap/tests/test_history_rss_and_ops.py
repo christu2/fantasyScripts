@@ -428,6 +428,78 @@ class TestProcessLockAndRSSBuilder(unittest.TestCase):
             self.assertEqual(mock_post.call_args.kwargs["headers"]["Authorization"], "Bearer fake-tok")
             self.assertEqual(mock_patch.call_count, 1)
 
+    def test_playoff_clinch_losers_bracket_and_tuesday_auto_publish(self):
+        from FantasyRecap.generate_notebook_payload import (
+            build_bfl_playoff_bracket_summary,
+            classify_bfl_clinch_status,
+            classify_bfl_playoff_matchup,
+        )
+        from FantasyRecap.gemini_podcast_generator import (
+            format_bfl_episode_title,
+            partition_playoff_matchups,
+        )
+        from FantasyRecap.bfl_auto_scheduler import load_scheduler_state
+
+        # 1. Clinch / Elimination status (Weeks 12–13 Monte Carlo + Week 14 locked)
+        self.assertEqual(classify_bfl_clinch_status(12, 1, {"bye_pct": 100.0, "div_title_pct": 100.0, "playoff_pct": 100.0}), "CLINCHED #1 SEED & FIRST-ROUND BYE")
+        self.assertEqual(classify_bfl_clinch_status(12, 2, {"bye_pct": 10.0, "div_title_pct": 100.0, "playoff_pct": 100.0}), "CLINCHED DIVISION & PLAYOFFS")
+        self.assertEqual(classify_bfl_clinch_status(13, 5, {"bye_pct": 0.0, "div_title_pct": 5.0, "playoff_pct": 100.0}), "CLINCHED PLAYOFF BERTH")
+        self.assertIn("LOSER'S BRACKET", classify_bfl_clinch_status(13, 14, {"bye_pct": 0.0, "div_title_pct": 0.0, "playoff_pct": 0.0}))
+        self.assertEqual(classify_bfl_clinch_status(13, 8, {"bye_pct": 0.0, "div_title_pct": 12.0, "playoff_pct": 44.0}), "")
+        self.assertEqual(classify_bfl_clinch_status(14, 1, {}), "CLINCHED #1 SEED & FIRST-ROUND BYE")
+        self.assertIn("LOSER'S BRACKET", classify_bfl_clinch_status(14, 8, {}))
+
+        # 2. Playoff & Loser's Bracket classification (Weeks 15, 16, 17 + 3rd-place detection!)
+        teams = {
+            1: {"id": 1, "owner": "Seed1 Bye"},
+            2: {"id": 2, "owner": "Seed2 Team"},
+            3: {"id": 3, "owner": "Seed3 Team"},
+            4: {"id": 4, "owner": "Seed4 Team"},
+            8: {"id": 8, "owner": "Seed8 LoserBye"},
+            9: {"id": 9, "owner": "Seed9 Loser"},
+            10: {"id": 10, "owner": "Seed10 Loser"},
+        }
+        seed_map = {v["owner"]: {"seed": k, "div_name": "East"} for k, v in teams.items()}
+        wk15_wb = {"winner": teams[2], "loser": teams[3], "away_score": 120.0, "home_score": 110.0, "playoff_tier": "WINNERS_BRACKET", "is_winners_bracket": True}
+        wk15_lb = {"winner": teams[9], "loser": teams[10], "away_score": 95.0, "home_score": 88.0, "playoff_tier": "LOSERS_CONSOLATION_LADDER", "is_losers_bracket": True}
+
+        cls15_wb = classify_bfl_playoff_matchup(wk15_wb, 15, seed_map, [], teams)
+        cls15_lb = classify_bfl_playoff_matchup(wk15_lb, 15, seed_map, [], teams)
+        self.assertEqual(cls15_wb["category"], "winners_bracket")
+        self.assertIn("QUARTERFINAL", cls15_wb["badge"])
+        self.assertEqual(cls15_lb["category"], "losers_bracket")
+        self.assertIn("#1 overall", cls15_lb["stakes"])
+
+        # Week 17: distinguish 3rd-place payout game (two Wk 16 Semifinal losers: 3 vs 4) from 5th-place game
+        raw_sched = [
+            {"matchupPeriodId": 16, "playoffTierType": "WINNERS_BRACKET", "away": {"teamId": 1, "totalPoints": 130.0}, "home": {"teamId": 4, "totalPoints": 100.0}},
+            {"matchupPeriodId": 16, "playoffTierType": "WINNERS_BRACKET", "away": {"teamId": 2, "totalPoints": 125.0}, "home": {"teamId": 3, "totalPoints": 105.0}},
+        ]
+        wk17_3rd = {"winner": teams[3], "loser": teams[4], "away_score": 115.0, "home_score": 102.0, "playoff_tier": "WINNERS_CONSOLATION_LADDER", "is_winners_consolation": True}
+        cls17_3rd = classify_bfl_playoff_matchup(wk17_3rd, 17, seed_map, raw_sched, teams)
+        self.assertIn("3RD PLACE CASH PAYOUT", cls17_3rd["badge"])
+
+        # 3. Week 15 Bracket summary identifies BOTH #1 Seed Bye & #8 Loser's Bracket Bye!
+        summary15 = build_bfl_playoff_bracket_summary({"schedule": []}, 15, teams, seed_map, [wk15_wb, wk15_lb])
+        self.assertIn("Seed1 Bye", summary15)
+        self.assertIn("Seed8 LoserBye", summary15)
+        self.assertIn("1st choice of next year's draft slot", summary15)
+
+        # 4. Episode titles & playoff matchup partitioning
+        self.assertIn("Playoff Quarterfinals", format_bfl_episode_title(2026, 15))
+        self.assertIn("Super Bowl Championship Finale", format_bfl_episode_title(2026, 17))
+        wb_p, lb_p, wc_p = partition_playoff_matchups([
+            "### 🏟️ MATCHUP #1 OF 3: A vs B [🏆 PLAYOFF QUARTERFINAL]\n**Bracket Stakes (WINNERS_BRACKET):** ...",
+            "### 🏟️ MATCHUP #2 OF 3: C vs D [🎯 LOSER'S BRACKET RD 1]\n**Bracket Stakes (LOSERS_BRACKET):** ...",
+            "### 🏟️ MATCHUP #3 OF 3: E vs F [🥉 3RD PLACE CASH PAYOUT GAME]\n**Bracket Stakes (WINNERS_CONSOLATION):** ...",
+        ])
+        self.assertEqual((len(wb_p), len(lb_p), len(wc_p)), (1, 1, 1))
+
+        # 5. Auto-scheduler initializes Tuesday podcast auto-publish flag cleanly
+        st = load_scheduler_state(2099, 15)
+        self.assertIn("tuesday_podcast_published", st)
+        self.assertFalse(st["tuesday_podcast_published"])
+
 
 if __name__ == "__main__":
     unittest.main()

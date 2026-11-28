@@ -134,6 +134,7 @@ def load_scheduler_state(season: int, week: int) -> dict:
         "post_mnf_payload_generated": False,
         "tuesday_morning_payload_refreshed": False,
         "tuesday_awards_posted": False,
+        "tuesday_podcast_published": False,
         "tuesday_hub_deployed": False,
         "last_live_tick_at": None,
         "all_games_final_first_seen_epoch": None,
@@ -328,6 +329,22 @@ def check_and_run_orchestrator(override_season: int = None, override_week: int =
                     st["tuesday_awards_posted"] = True
                     save_scheduler_state(season, week, st)
 
+            if st.get("tuesday_morning_payload_refreshed") and not st.get("tuesday_podcast_published"):
+                ok_pod_pub = run_py_script(
+                    [
+                        "gemini_podcast_generator.py",
+                        "--season", str(season),
+                        "--week", str(week),
+                        "--deep",
+                        "--rss",
+                        "--publish-discord",
+                    ],
+                    f"Week {week} Tuesday Auto-Published BFL Podcast (Deep • RSS + Discord)",
+                )
+                if ok_pod_pub:
+                    st["tuesday_podcast_published"] = True
+                    save_scheduler_state(season, week, st)
+
             if not st.get("tuesday_hub_deployed"):
                 ok_hub = run_py_script(
                     ["game_day_hub_refresher.py", "--season", str(season), "--force"],
@@ -381,7 +398,8 @@ def print_status(override_season: int = None, override_week: int = None):
     print(f"  4. Monday Post-MNF Podcast Scoreboard      : {'✅ DONE' if st.get('post_mnf_payload_generated') else '⏳ PENDING (Fires 12 mins after MNF hits FINAL)'}")
     print(f"  5. Tuesday 6:45 AM CT Morning Refresh      : {'✅ DONE' if st.get('tuesday_morning_payload_refreshed') else '⏳ PENDING (Fires Tue >= 6:45 AM CT)'}")
     print(f"  6. Tuesday Weekly Awards & Briefing Post   : {'✅ DONE' if st.get('tuesday_awards_posted') else '⏳ PENDING (Fires Tue >= 6:45 AM CT)'}")
-    print(f"  7. Tuesday League Hub & Playoff Machine    : {'✅ DONE' if st.get('tuesday_hub_deployed') else '⏳ PENDING (Fires Tue >= 6:45 AM CT)'}")
+    print(f"  7. Tuesday Auto-Published Podcast (Deep)   : {'✅ DONE' if st.get('tuesday_podcast_published') else '⏳ PENDING (Fires Tue >= 6:45 AM CT)'}")
+    print(f"  8. Tuesday League Hub & Playoff Machine    : {'✅ DONE' if st.get('tuesday_hub_deployed') else '⏳ PENDING (Fires Tue >= 6:45 AM CT)'}")
     print("-" * 78)
     print(f"🏈 NFL WEEK {week} GAME WINDOWS ({len(games)} Games):")
     for g in games:

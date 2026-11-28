@@ -212,6 +212,40 @@ def apply_phonetics(script_text: str) -> str:
     return out
 
 
+def format_bfl_episode_title(season: int, week: int) -> str:
+    """Returns a broadcast-ready episode title tailored to regular season vs. BFL Playoff rounds."""
+    if week == 17:
+        return f"Week 17 Super Bowl Championship Finale ({season}) — BFL Playoff Hangover"
+    if week == 16:
+        return f"Week 16 Playoff Semifinals ({season}) — BFL Playoff Hangover"
+    if week == 15:
+        return f"Week 15 Playoff Quarterfinals ({season}) — BFL Playoff Hangover"
+    if week == 14:
+        return f"Week 14 Regular Season Finale ({season}) — BFL Tuesday Morning Hangover"
+    return f"Week {week} ({season}) — BFL Tuesday Morning Hangover"
+
+
+def partition_playoff_matchups(matchups: List[str]) -> Tuple[List[str], List[str], List[str]]:
+    """
+    Splits Act 2 matchup blocks during Playoff Weeks (15–17) into:
+      - `winners_bracket`: Championship Quarterfinals / Semifinals / Super Bowl
+      - `losers_bracket`: 9-team Loser's Bracket (fighting for 1st choice of next year's draft pick!)
+      - `winners_consolation`: 3rd-Place Cash Payout Game & 5th-Place seeding games
+    """
+    wb, lb, wc = [], [], []
+    for m in matchups:
+        head = m[:450]
+        if "Bracket Stakes (WINNERS_BRACKET)" in head or "PLAYOFF QUARTERFINAL" in head or "PLAYOFF SEMIFINAL" in head or "BFL SUPER BOWL CHAMPIONSHIP" in head:
+            wb.append(m)
+        elif "Bracket Stakes (LOSERS_BRACKET)" in head or "LOSER'S BRACKET" in head:
+            lb.append(m)
+        elif "Bracket Stakes (WINNERS_CONSOLATION)" in head or "3RD PLACE" in head or "PLAYOFF CONSOLATION" in head:
+            wc.append(m)
+        else:
+            wb.append(m)
+    return wb, lb, wc
+
+
 def extract_scoreboard_sections(payload_md: str) -> dict:
     """
     Splits `notebook_payload_week_{W}_{Y}.md` into logical broadcast acts so long
@@ -337,6 +371,18 @@ CRITICAL WRITING RULES FOR LIFELIKE SPORTS-RADIO BANTER:
    - Stick strictly to verified scores, playoff odds, Discord quotes, and players in the source below—never invent stats or injuries, never say "Data Sheet", and frame mid-game Discord trash talk against how the game actually ended.
    - Match your dramatic framing to each team's ACTUAL playoff odds (e.g., don't say a loss "obliterated" a 6 and 4 team's playoff hopes if they still sit at 88% playoff odds—call it a missed chance at the #1 Bye or division lead!).
 """
+    if week >= 12:
+        if week <= 14:
+            base_rules += """7. PLAYOFF CLINCHING, ELIMINATION & BFL LOSER'S BRACKET STAKES (WEEKS 12–14):
+   - Always honor exact clinching and elimination tags in the source: celebrate teams that have **clinched the #1 Bye, their Division, or a Playoff berth** (never call a clinched team "fighting for survival"!).
+   - For teams mathematically **eliminated from the 7-team playoff field**, note clearly that they are headed to the **BFL Loser's Bracket**—and explain why those games STILL matter: in the BFL, the **winner of the Loser's Bracket gets first choice of what draft pick they want next year (almost always taking #1 overall), second place gets second choice, and it follows that exact pattern down the bracket!**
+"""
+        else:
+            base_rules += f"""7. BFL PLAYOFF & LOSER'S BRACKET RULES (WEEK {week} — POSTSEASON EDITION):
+   - The regular season is OVER! Never talk about regular-season standings or playoff odds percentages as if teams are still trying to qualify.
+   - **WINNERS BRACKET (Championship Chase):** 7 teams made the playoffs (Seed #1 earned a Week 15 First-Round Bye). In Week 16 Semifinals, **NFL Dynamic Re-Seeding** means Seed #1 plays the lowest surviving Quarterfinal winner. Week 17 is the **BFL Super Bowl Championship** for The Jabroni Trophy (plus Top-3 cash payouts, so the Week 17 3rd-Place game pays real money!).
+   - **LOSER'S BRACKET (9 Non-Playoff Teams — Next Year's Draft Seeding):** NEVER call the Loser's Bracket meaningless or confuse a Loser's Bracket game for a Championship playoff matchup! Explicitly remind listeners that in the BFL, **the winner of the Loser's Bracket gets first choice of what draft pick they want next season (usually taking #1 overall), runner-up gets second choice, and it follows that exact pattern down the bracket!**
+"""
 
     if length_mode == "sample":
         headline = _trim_matchup_for_script(pick_headline_matchup(sections["matchups"]))
@@ -383,7 +429,116 @@ TASK (SAMPLE PART 2 OF 2 — HEADLINE MATCHUP SHOWCASE, ~340–400 words, 18–2
     trade_count = sections["act1"].count("#### 🔄 Trade")
 
     if length_mode == "deep":
-        # DEEP-DIVE 32-40 MINUTE MODE: 11 rich segments
+        # PLAYOFF EDITION (Weeks 15–17): Spotlight WINNERS_BRACKET Championship games with dedicated deep-dives,
+        # give Playoff Consolation (3rd/5th place) proper coverage, and bundle the 4 LOSER'S BRACKET games into a
+        # lively, dedicated "Next Year's #1 Draft Pick Choice" segment!
+        if week >= 15 and matchups:
+            wb_m, lb_m, wc_m = partition_playoff_matchups(matchups)
+            if wb_m:
+                round_name = "Quarterfinals" if week == 15 else ("Semifinals" if week == 16 else "Super Bowl Championship Finale")
+                total_segs = 1 + len(wb_m) + (1 if wc_m else 0) + (1 if lb_m else 0) + 1
+                p1 = f"""{base_rules}
+
+TASK (SEGMENT 1 OF {total_segs} — PLAYOFF COLD OPEN: WEEK {week} {round_name.upper()}, 180–260 WORDS, 10–14 SNAPPY TURNS):
+- High-energy SportsCenter playoff open welcoming BFL listeners to the **Week {week} {round_name}** edition of the Tuesday Morning Hangover (NO final score spoilers yet!).
+- Set the stage for win-or-go-home Jabroni Trophy stakes (if Week 15, shout out the #1 Seed resting on its First-Round Bye awaiting the lowest surviving seed via Dynamic Re-Seeding; if Week 16, hype the trip to the BFL Super Bowl; if Week 17, hype Championship Glory!) AND tease the Loser's Bracket battle for **first choice of next year's draft pick (usually #1 overall)**.
+- Briefly hit any funny waiver/injury notes from Act 1 if relevant, then hand off straight into our first Championship matchup!
+
+--- ACT 1 ---
+{sections['act1'][:3500]}
+"""
+                segments.append(("seg01_playoff_intro", _get_or_write_segment("seg01_playoff_intro", f"[1/{total_segs}] Writing Playoff Cold Open ({round_name})", p1, min_words=110)))
+                prev_label = f"the Week {week} {round_name} Cold Open"
+                seg_num = 1
+
+                for idx, m_block in enumerate(wb_m, 1):
+                    seg_num += 1
+                    trimmed_m = _trim_matchup_for_script(m_block, max_chars=11000)
+                    m_title = trimmed_m.splitlines()[0].replace("### 🏟️", "").strip() if trimmed_m else f"Championship Game {idx}"
+                    target_w = "1,050–1,250 WORDS, 44–54 TURNS (THIS IS THE BFL SUPER BOWL CHAMPIONSHIP — MAKE IT AN EPIC MAIN EVENT!)" if week == 17 else "850–980 WORDS, 38–46 DYNAMIC TURNS"
+                    prompt_wb = f"""{base_rules}
+
+TASK (SEGMENT {seg_num} OF {total_segs} — CHAMPIONSHIP WINNERS BRACKET DEEP-DIVE #{idx} OF {len(wb_m)}, TARGET {target_w}):
+- Give THIS win-or-go-home Championship matchup a dramatic, unhurried sports-talk breakdown!{_continuity_hint(prev_label)}
+- Vary your entry point: open with the biggest playoff shockwave, clutch performance, heartbreaking start/sit call, injury break, or funniest Discord message!
+- Cover: (1) exact Live Game Desk swings & Discord quotes, (2) hero/bust player performances, draft steals, & lineup decisions, and (3) what winning/losing means for the Jabroni Trophy chase (advancing to Week 16 Dynamic Re-Seeding vs #1 Seed, reaching the Week 17 Super Bowl, or hoisting the Jabroni Trophy!).
+- End cleanly on the verdict for THIS Championship matchup.
+
+--- CHAMPIONSHIP MATCHUP SOURCE ---
+{trimmed_m}
+"""
+                    seg_key = f"seg{seg_num:02d}_playoff_wb_{idx:02d}"
+                    seg_txt = _get_or_write_segment(seg_key, f"[{seg_num}/{total_segs}] Writing Championship Deep-Dive #{idx}/{len(wb_m)}", prompt_wb, min_words=320)
+                    segments.append((seg_key, seg_txt))
+                    prev_label = m_title
+
+                if wc_m:
+                    seg_num += 1
+                    wc_joined = "\n\n---\n\n".join(_trim_matchup_for_script(m, max_chars=4500) for m in wc_m)
+                    wc_focus = "Give the **3rd Place Cash Payout Game** real broadcast respect (money is on the line!), and briefly wrap the 5th-place game." if week == 17 else "Briefly cover the Playoff Consolation placement game among Quarterfinal losers."
+                    prompt_wc = f"""{base_rules}
+
+TASK (SEGMENT {seg_num} OF {total_segs} — PLAYOFF CONSOLATION & 3RD PLACE PAYOUT DESK, TARGET 420–540 WORDS, 20–26 TURNS):
+- Jump straight into the Playoff Consolation / Placement matchup(s)!{_continuity_hint(prev_label)}
+- {wc_focus}
+- Hit the key scores, standout players, and any funny Discord banter.
+
+--- PLAYOFF CONSOLATION SOURCE ---
+{wc_joined}
+"""
+                    wc_key = f"seg{seg_num:02d}_playoff_consolation"
+                    segments.append((wc_key, _get_or_write_segment(wc_key, f"[{seg_num}/{total_segs}] Writing Playoff Consolation / 3rd Place Desk", prompt_wc, min_words=180)))
+                    prev_label = "the Playoff Consolation Desk"
+
+                if lb_m:
+                    seg_num += 1
+                    lb_joined = "\n\n---\n\n".join(_trim_matchup_for_script(m, max_chars=3600) for m in lb_m)
+                    lb_stakes = (
+                        "Crown the Loser's Bracket Champion who just won **first choice of next year's draft pick (almost certainly taking #1 overall)**, note who gets 2nd choice and how the rest of next year's draft-slot selection order shakes out!"
+                        if week == 17 else
+                        "Remind listeners why the Loser's Bracket matters in the BFL: **the winner of the Loser's Bracket earns first choice of what draft pick they want next year (usually taking #1 overall), second place gets second choice, and it follows that exact pattern down the bracket!**"
+                    )
+                    prompt_lb = f"""{base_rules}
+
+TASK (SEGMENT {seg_num} OF {total_segs} — LOSER'S BRACKET: NEXT YEAR'S #1 DRAFT PICK CHOICE DESK ({len(lb_m)} GAMES), TARGET 680–820 WORDS, 30–38 LIVELY TURNS):
+- Jump straight into the **BFL Loser's Bracket (Draft Pick Choice Ladder)**!{_continuity_hint(prev_label)}
+- {lb_stakes}
+- Cover ALL {len(lb_m)} Loser's Bracket matchups briskly with real energy—highlight the final scores, who stays alive for the #1 draft pick choice vs. who got bounced down the draft board, standout performances, and the funniest Discord quotes!
+
+--- LOSER'S BRACKET MATCHUPS ---
+{lb_joined}
+"""
+                    lb_key = f"seg{seg_num:02d}_losers_bracket_draft_lottery"
+                    segments.append((lb_key, _get_or_write_segment(lb_key, f"[{seg_num}/{total_segs}] Writing Loser's Bracket Draft-Slot Desk ({len(lb_m)} games)", prompt_lb, min_words=260)))
+                    prev_label = "the Loser's Bracket Draft-Slot Desk"
+
+                seg_num += 1
+                act3_playoff = sections["act3"][:15000]
+                if week == 17:
+                    outro_task = (
+                        f"TASK (FINAL SEGMENT {seg_num} OF {total_segs} — SEASON {season} FINALE WRAP-UP, CHAMPION TRIBUTE & NEXT YEAR'S DRAFT ORDER, TARGET 600–750 WORDS, 26–34 TURNS):\n"
+                        f"- Deliver a memorable Season {season} finale wrap-up!{_continuity_hint(prev_label)}\n"
+                        f"- Celebrate the newly crowned Jabroni Trophy Champion, recap the Top-3 payout podium, shout out the Loser's Bracket winner who locked up **first choice of next year's draft pick (almost certainly #1 overall)**, and close with an epic offseason sign-off!"
+                    )
+                else:
+                    nxt_lbl = "Week 16 Re-Seeded Semifinals (with the #1 Seed entering off the Bye against the lowest surviving seed!)" if week == 15 else "Week 17 BFL Super Bowl Championship, 3rd-Place Payout Game & Loser's Bracket Draft-Pick Final"
+                    outro_task = (
+                        f"TASK (FINAL SEGMENT {seg_num} OF {total_segs} — BRACKET RESET, {nxt_lbl.upper()} PREVIEW & BOLD PICKS, TARGET 680–820 WORDS, 30–38 TURNS):\n"
+                        f"- Zoom out on the updated Playoff & Loser's Bracket picture and preview the **{nxt_lbl}**!{_continuity_hint(prev_label)}\n"
+                        f"- Break down each upcoming Winners Bracket showdown (with H2H history and bold Chris & Dave picks!) AND spotlight who is favored in the Loser's Bracket chase for next year's #1 draft pick choice before a punchy sign-off!"
+                    )
+                p_po_outro = f"""{base_rules}
+
+{outro_task}
+
+--- ACT 3 (BRACKET SUMMARY & NEXT WEEK PREVIEW) ---
+{act3_playoff}
+"""
+                po_outro_key = f"seg{seg_num:02d}_playoff_bracket_outro"
+                segments.append((po_outro_key, _get_or_write_segment(po_outro_key, f"[{seg_num}/{total_segs}] Writing Playoff Bracket Reset & Preview/Finale", p_po_outro, min_words=240)))
+                return segments
+
+        # DEEP-DIVE 32-40 MINUTE MODE (Regular Season Weeks 1–14): 11 rich segments
         # (Act 1 Intro/Trades + 1 deep segment per matchup + Act 3A Standings/Divisions + Act 3B Next-Week Preview & Picks)
         total_segs = len(matchups) + 3
         if trade_count <= 1:
@@ -461,10 +616,24 @@ TASK (CONTINUATION — ADD ~320–400 WORDS / 14–18 TURNS TO THIS SAME MATCHUP
         act3_next_week_only = next_wk_split[1][:8000] if len(next_wk_split) > 1 else act3_text[-8000:]
 
         seg_standings_num = total_segs - 1
-        p_standings = f"""{base_rules}
+        if week == 14:
+            p_standings = f"""{base_rules}
 
-TASK (SEGMENT {seg_standings_num} OF {total_segs} — POST-WEEK {week} STANDINGS, ALL 4 DIVISION RACES & PLAYOFF PICTURE, TARGET 720–850 WORDS, 32–40 TURNS):
+TASK (SEGMENT {seg_standings_num} OF {total_segs} — FINAL REGULAR SEASON STANDINGS, LOCKED 7-TEAM PLAYOFF FIELD & LOSER'S BRACKET SEEDING, TARGET 720–850 WORDS, 32–40 TURNS):
+- The 14-week regular season is OFFICIALLY OVER!{_continuity_hint(prev_label)}
+- Celebrate the #1 Seed First-Round Bye winner, all 4 Division Champions (#1–#4), and the 3 Wild Card qualifiers (#5–#7), plus highlight the heartbreak for #8–#10 who just missed out.
+- Clearly frame the **9-team Loser's Bracket** (Seeds #8–#16): explain that their season isn't over because in the BFL, **the winner of the Loser's Bracket gets first choice of next year's draft pick (usually #1 overall), second gets second choice, and it follows that exact pattern down the bracket!**
+- End cleanly setting up the Week 15 Playoff Quarterfinals & Loser's Bracket preview!
+
+--- ACT 3A (FINAL STANDINGS & LOCKED BRACKET) ---
+{act3_standings_only}
+"""
+        else:
+            p_standings = f"""{base_rules}
+
+TASK (SEGMENT {seg_standings_num} OF {total_segs} — POST-WEEK {week} STANDINGS, CLINCHING STATUS, ALL 4 DIVISION RACES & PLAYOFF PICTURE, TARGET 720–850 WORDS, 32–40 TURNS):
 - Now that all 8 games are in the books, zoom out across the entire league!{_continuity_hint(prev_label)}
+- Call out anyone who has **clinched the #1 Bye, a Division Crown, or a Playoff berth**, plus anyone mathematically **eliminated into the Loser's Bracket** (reminding listeners that winning the Loser's Bracket earns 1st choice of next year's draft pick, usually #1 overall!).
 - Unpack ALL FOUR Division Races (North, South, East, West) thoroughly—who leads, who holds tiebreakers, and which divisions could send multiple Wild Cards.
 - Break down the #1 Seed First-Round Bye race, the 7-team Wild Card cutline (#5–#7 vs. First Team Out #8–#11), surging/freefalling streaks, and the league's biggest Lucky vs. Unlucky scoring profiles (PF vs. PA).
 - End cleanly setting up the Week {week + 1} preview ("Now let's look ahead to Week {week + 1} and the biggest games on the slate.").
@@ -1197,14 +1366,15 @@ def run_generator(
     mins, secs = int(total_audio_sec // 60), int(total_audio_sec % 60)
     print(f"\n🎉 DONE! Mastered MP3: {mp3_out} ({mins}m {secs}s • {size_mb} MB @ 128 kbps)")
 
+    ep_title = format_bfl_episode_title(season, week)
     rss_info = None
     if update_rss or rss_base_url:
         rss_info = add_episode_to_rss(
             season=season,
             week=week,
             audio_path=str(mp3_out),
-            title=f"Week {week} ({season}) — BFL Tuesday Morning Hangover",
-            notes=f"Automated Gemini Native TTS broadcast (Chris & Dave) for BFL Week {week}.",
+            title=ep_title,
+            notes=f"Automated BFL Studio Desk broadcast (Chris & Dave) for Week {week}.",
             episode_type="gemini",
             base_url=rss_base_url,
         )
@@ -1216,8 +1386,11 @@ def run_generator(
             season=season,
             week_num=week,
             audio_path=str(mp3_out),
-            notes="Automated Gemini Native TTS Edition (Chris & Dave).",
+            notes="Automated BFL Studio Desk Edition (Chris & Dave).",
             update_rss=False,
+            title_override=ep_title,
+            edition_label="BFL Studio Desk",
+            rss_feed_url=(rss_info or {}).get("feed_url", ""),
         )
 
     return {

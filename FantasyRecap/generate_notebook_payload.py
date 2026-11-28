@@ -1505,6 +1505,202 @@ def build_live_game_desk_recap_section(season: int, week_num: int, matchups: lis
     return out
 
 
+def classify_bfl_clinch_status(week_num: int, seed_idx: int, po_info: dict) -> str:
+    """
+    Determines exact clinch / elimination status for Weeks 11–14:
+      - Week 14 (Regular Season Finale): locks #1 Bye, Division Champs (#2-#4), Wild Cards (#5-#7),
+        and Loser's Bracket (#8-#16 fighting for 1st choice of next year's draft slot).
+      - Weeks 11–13: uses Monte Carlo 100.0% / 0.0% bounds from `simulate_league_playoff_odds_from_espn`.
+    """
+    if week_num >= 14:
+        if seed_idx == 1:
+            return "CLINCHED #1 SEED & FIRST-ROUND BYE"
+        if seed_idx <= 4:
+            return "CLINCHED DIVISION & PLAYOFFS"
+        if seed_idx <= 7:
+            return "CLINCHED PLAYOFF BERTH"
+        return "ELIMINATED → LOSER'S BRACKET (NEXT YEAR'S DRAFT PICK CHOICE)"
+    if week_num < 11 or not po_info:
+        return ""
+    if float(po_info.get("bye_pct", 0.0)) >= 99.95:
+        return "CLINCHED #1 SEED & FIRST-ROUND BYE"
+    if float(po_info.get("div_title_pct", 0.0)) >= 99.95:
+        return "CLINCHED DIVISION & PLAYOFFS"
+    if float(po_info.get("playoff_pct", 0.0)) >= 99.95:
+        return "CLINCHED PLAYOFF BERTH"
+    if float(po_info.get("playoff_pct", 100.0)) <= 0.05:
+        return "ELIMINATED → LOSER'S BRACKET (NEXT YEAR'S DRAFT PICK CHOICE)"
+    return ""
+
+
+def classify_bfl_playoff_matchup(
+    matchup: dict,
+    week_num: int,
+    seed_map: dict,
+    raw_schedule: list,
+    teams: dict,
+) -> dict:
+    """
+    Classifies any Week 15–17 BFL game into its exact bracket tier, headline badge, and stakes:
+      - `WINNERS_BRACKET`: Quarterfinals (Wk 15), Re-Seeded Semifinals (Wk 16), Super Bowl Championship (Wk 17)
+      - `LOSERS_CONSOLATION_LADDER`: 9-team Loser's Bracket where the winner gets 1st choice of next year's
+        draft pick (usually #1 overall), 2nd gets 2nd choice, and down the ladder!
+      - `WINNERS_CONSOLATION_LADDER`: 3rd-Place Cash Payout Game (between Week 16 Semifinal losers) or 5th-Place game
+    """
+    tier = str(matchup.get("playoff_tier", "NONE") or "NONE")
+    if week_num < 15:
+        return {"category": "regular", "badge": "", "stakes": ""}
+
+    if tier == "WINNERS_BRACKET" or matchup.get("is_winners_bracket"):
+        if week_num == 15:
+            return {
+                "category": "winners_bracket",
+                "badge": "🏆 PLAYOFF QUARTERFINAL (WIN-OR-GO-HOME)",
+                "stakes": "Winner advances to the Week 16 Semifinals (Dynamic Re-Seeding: lowest surviving seed faces the #1 Seed coming off its Bye). Loser is eliminated from Jabroni Trophy contention.",
+            }
+        if week_num == 16:
+            return {
+                "category": "winners_bracket",
+                "badge": "🏆 PLAYOFF SEMIFINAL (BFL SUPER BOWL BERTH AT STAKE)",
+                "stakes": "Winner advances to the Week 17 BFL Super Bowl Championship and locks in a Top-2 payout. Loser drops to the Week 17 3rd-Place Cash Payout Game.",
+            }
+        return {
+            "category": "winners_bracket",
+            "badge": "👑 BFL SUPER BOWL CHAMPIONSHIP (FOR THE JABRONI TROPHY!)",
+            "stakes": "THE CHAMPIONSHIP GAME! Winner hoists The Jabroni Trophy and takes 1st-place payout; loser finishes as BFL Runner-Up.",
+        }
+
+    if "LOSER" in tier or matchup.get("is_losers_bracket"):
+        if week_num == 15:
+            return {
+                "category": "losers_bracket",
+                "badge": "🎯 LOSER'S BRACKET RD 1 (NEXT YEAR'S #1 DRAFT PICK CHOICE)",
+                "stakes": "BFL Draft Seeding Stakes: Winner of the Loser's Bracket gets 1st choice of what draft pick they want next season (almost always #1 overall), 2nd gets 2nd choice, and so on down the bracket!",
+            }
+        if week_num == 16:
+            return {
+                "category": "losers_bracket",
+                "badge": "🎯 LOSER'S BRACKET SEMIS / DRAFT-SLOT LADDER",
+                "stakes": "BFL Draft Seeding Stakes: Fighting to reach the Loser's Bracket Championship for 1st choice of next year's draft pick (usually #1 overall) and optimal draft-slot order!",
+            }
+        return {
+            "category": "losers_bracket",
+            "badge": "🎯 LOSER'S BRACKET FINALS (NEXT YEAR'S DRAFT PICK ORDER)",
+            "stakes": "BFL Draft Seeding Finale: The Loser's Bracket Champion earns 1st choice of next year's draft pick (usually #1 overall), runner-up gets 2nd choice, and it follows that exact pattern down the bracket!",
+        }
+
+    # WINNERS_CONSOLATION_LADDER (5th/6th/7th in Wk 16; 3rd Place Payout Game vs 5th Place in Wk 17)
+    if week_num == 17:
+        wk16_wb_losers = set()
+        for g in (raw_schedule or []):
+            if g.get("matchupPeriodId") == 16 and str(g.get("playoffTierType", "")) == "WINNERS_BRACKET":
+                a_id = (g.get("away") or {}).get("teamId")
+                h_id = (g.get("home") or {}).get("teamId")
+                a_pts = float((g.get("away") or {}).get("totalPoints") or 0.0)
+                h_pts = float((g.get("home") or {}).get("totalPoints") or 0.0)
+                if a_id and h_id and (a_pts > 0 or h_pts > 0):
+                    wk16_wb_losers.add(a_id if a_pts < h_pts else h_id)
+        w_id = matchup["winner"]["id"] if isinstance(matchup.get("winner"), dict) else None
+        l_id = matchup["loser"]["id"] if isinstance(matchup.get("loser"), dict) else None
+        if w_id in wk16_wb_losers and l_id in wk16_wb_losers:
+            return {
+                "category": "winners_consolation",
+                "badge": "🥉 3RD PLACE CASH PAYOUT GAME",
+                "stakes": "Two Week 16 Semifinal losers battling for the 3rd-place bronze cash payout!",
+            }
+        return {
+            "category": "winners_consolation",
+            "badge": "📊 PLAYOFF CONSOLATION (5TH PLACE GAME)",
+            "stakes": "Quarterfinal losers playing out final playoff-tier seeding (5th/6th place).",
+        }
+    return {
+        "category": "winners_consolation",
+        "badge": "📊 PLAYOFF CONSOLATION (5TH–7TH PLACE SEEDING)",
+        "stakes": "Eliminated Quarterfinalists playing for final playoff-tier placement.",
+    }
+
+
+def build_bfl_playoff_bracket_summary(
+    raw_data: dict,
+    week_num: int,
+    teams: dict,
+    seed_map: dict,
+    matchups: list,
+) -> str:
+    """
+    Builds a crisp, structured Playoff & Loser's Bracket Summary for Weeks 14–17:
+      - Identifies First-Round Bye teams (#1 Seed Championship Bye & #8 Seed Loser's Bracket Bye)
+      - Summarizes Winners Bracket results, advancing teams, and Dynamic Re-Seeding matchups
+      - Summarizes the Loser's Bracket Draft-Slot Choice Ladder (winner picks draft slot 1st next year!)
+    """
+    if week_num < 14:
+        return ""
+
+    schedule = raw_data.get("schedule", []) or []
+    ordered_by_seed = sorted(seed_map.items(), key=lambda kv: kv[1].get("seed", 99))
+    seed1_own = ordered_by_seed[0][0] if ordered_by_seed else ""
+    seed8_own = ordered_by_seed[7][0] if len(ordered_by_seed) >= 8 else ""
+
+    lines = []
+    if week_num == 14:
+        lines.append("### 🏟️ LOCKED WEEK 15 PLAYOFF BRACKET & LOSER'S BRACKET STAKES")
+        lines.append(f"- 🌟 **#1 Seed First-Round Bye (Awaits Lowest Surviving Quarterfinal Winner in Week 16 Semis):** **{seed1_own}**")
+        if len(ordered_by_seed) >= 7:
+            lines.append(f"- 🏆 **Week 15 Quarterfinals (Win-or-Go-Home):** Seed #2 **{ordered_by_seed[1][0]}** vs Seed #7 **{ordered_by_seed[6][0]}** | Seed #3 **{ordered_by_seed[2][0]}** vs Seed #6 **{ordered_by_seed[5][0]}** | Seed #4 **{ordered_by_seed[3][0]}** vs Seed #5 **{ordered_by_seed[4][0]}**")
+        lines.append(f"- 🎯 **Loser's Bracket (9 Non-Playoff Teams, Seeds #8–#16 — Next Year's Draft Pick Choice):** Winner of the Loser's Bracket earns **1st choice of what draft pick they want next season (almost always #1 overall)**, 2nd place gets 2nd choice, and it follows that pattern down the bracket! Seed #8 (**{seed8_own}**) earns the Loser's Bracket First-Round Bye.")
+        return "\n".join(lines) + "\n\n"
+
+    # Weeks 15, 16, 17: Identify who played this week vs who had a Bye
+    played_ids = set()
+    wb_games, lb_games, wc_games = [], [], []
+    for m in matchups:
+        if isinstance(m.get("winner"), dict):
+            played_ids.add(m["winner"]["id"])
+        if isinstance(m.get("loser"), dict):
+            played_ids.add(m["loser"]["id"])
+        cls = classify_bfl_playoff_matchup(m, week_num, seed_map, schedule, teams)
+        if cls["category"] == "winners_bracket":
+            wb_games.append((m, cls))
+        elif cls["category"] == "losers_bracket":
+            lb_games.append((m, cls))
+        else:
+            wc_games.append((m, cls))
+
+    bye_owners = [teams[tid]["owner"] for tid in teams if tid not in played_ids]
+    lines.append(f"### 🏆 WEEK {week_num} PLAYOFF BRACKET & LOSER'S BRACKET SCOREBOARD")
+    if week_num == 15 and bye_owners:
+        champ_bye = [o for o in bye_owners if seed_map.get(o, {}).get("seed", 99) <= 7]
+        loser_bye = [o for o in bye_owners if seed_map.get(o, {}).get("seed", 99) >= 8]
+        if champ_bye:
+            lines.append(f"- 🌟 **Championship #1 Seed First-Round Bye:** **{', '.join(champ_bye)}** (rested in Week 15 — enters Week 16 Semifinals against the **lowest surviving seed** via NFL Dynamic Re-Seeding!)")
+        if loser_bye:
+            lines.append(f"- 🎯 **Loser's Bracket First-Round Bye:** **{', '.join(loser_bye)}** (rested in Week 15 — enters Week 16 Loser's Bracket chasing 1st choice of next year's draft pick!)")
+
+    if wb_games:
+        lines.append(f"- **Championship Winners Bracket ({len(wb_games)} game{'s' if len(wb_games) != 1 else ''}):**")
+        for m, cls in wb_games:
+            w, l = m["winner"], m["loser"]
+            ws = seed_map.get(w["owner"], {}).get("seed", "?")
+            ls = seed_map.get(l["owner"], {}).get("seed", "?")
+            lines.append(f"  - [{cls['badge']}] **#{ws} {w['owner']}** def. **#{ls} {l['owner']}** ({max(m['away_score'], m['home_score']):.2f}–{min(m['away_score'], m['home_score']):.2f})")
+
+    if wc_games:
+        lines.append(f"- **Playoff Consolation / 3rd & 5th Place ({len(wc_games)} game{'s' if len(wc_games) != 1 else ''}):**")
+        for m, cls in wc_games:
+            w, l = m["winner"], m["loser"]
+            lines.append(f"  - [{cls['badge']}] **{w['owner']}** def. **{l['owner']}** ({max(m['away_score'], m['home_score']):.2f}–{min(m['away_score'], m['home_score']):.2f})")
+
+    if lb_games:
+        lines.append(f"- **🎯 Loser's Bracket — Next Year's Draft Pick Choice Ladder ({len(lb_games)} games; Winner of Loser's Bracket gets 1st choice of next year's draft slot, usually #1 overall, and it follows that pattern down!):**")
+        for m, cls in lb_games:
+            w, l = m["winner"], m["loser"]
+            ws = seed_map.get(w["owner"], {}).get("seed", "?")
+            ls = seed_map.get(l["owner"], {}).get("seed", "?")
+            lines.append(f"  - **#{ws} {w['owner']}** def. **#{ls} {l['owner']}** ({max(m['away_score'], m['home_score']):.2f}–{min(m['away_score'], m['home_score']):.2f})")
+
+    return "\n".join(lines) + "\n\n"
+
+
 def compute_live_playoff_picture(raw_data: dict, week_num: int, teams: dict, trajectories: dict, playoff_odds: dict) -> tuple:
     """
     Computes the live 7-team BFL Playoff Bracket (Seeds #1–#4 Division Leaders,
@@ -1619,6 +1815,9 @@ def compute_live_playoff_picture(raw_data: dict, week_num: int, teams: dict, tra
         div_name = records_by_owner[own]['division']
         div_order = sorted_divisions.get(div_name, [])
         div_rank = div_order.index(own) + 1 if own in div_order else 1
+        std_own = 'rej hoxha' if own.lower() == 'rej hoxha' else standardize_name(own)
+        po_info = playoff_odds.get(std_own, {})
+        clinch_status = classify_bfl_clinch_status(week_num, idx, po_info)
         if idx == 1:
             role = f"Seed #1 ({div_name} Leader & First-Round Bye Leader)"
         elif idx <= 4:
@@ -1629,19 +1828,56 @@ def compute_live_playoff_picture(raw_data: dict, week_num: int, teams: dict, tra
             role = f"#{idx} In The Hunt / On The Bubble ({div_rank}{'st' if div_rank==1 else ('nd' if div_rank==2 else ('rd' if div_rank==3 else 'th'))} in {div_name})"
         else:
             role = f"#{idx} Longshot / Spoiler Territory ({div_rank}{'st' if div_rank==1 else ('nd' if div_rank==2 else ('rd' if div_rank==3 else 'th'))} in {div_name})"
+        if clinch_status:
+            role = f"{role} [{clinch_status}]"
         seed_map[own] = {
             'seed': idx,
             'role': role,
             'div_rank': div_rank,
             'div_name': div_name,
+            'clinch_status': clinch_status,
         }
 
     weeks_left = max(0, 14 - week_num)
-    md = f"## 🏆 ACT 3: POST-WEEK {week_num} STANDINGS, PLAYOFF BRACKET & DIVISION RACES ({weeks_left} WEEKS LEFT)\n"
-    md += (
-        f"*Now that all 8 Week {week_num} matchups are covered, unpack the updated playoff picture with {weeks_left} regular-season weeks remaining: "
-        f"the 4 division races, head-to-head and Points-For tiebreakers, who holds the #1 First-Round Bye, Seeds #5–#7 in the Wild Card race, and the bubble teams fighting to get in.*\n\n"
-    )
+    if week_num >= 15:
+        md = f"## 🏆 ACT 3: WEEK {week_num} PLAYOFF BRACKET, CHAMPIONSHIP PATH & LOSER'S BRACKET DRAFT LOTTERY\n"
+        md += (
+            "*The regular season is finished. Focus Act 3 on the **Winners Bracket Championship chase** (Dynamic Re-Seeding: Seed #1 faces the lowest surviving seed in Week 16 Semis; Week 17 is the BFL Super Bowl for The Jabroni Trophy + Top-3 Cash Payouts) "
+            "AND the **Loser's Bracket (9 non-playoff teams)** where the **winner gets 1st choice of next year's draft pick (almost always #1 overall), 2nd place gets 2nd choice, and so on down the bracket!***\n\n"
+        )
+    elif week_num == 14:
+        md = f"## 🏆 ACT 3: FINAL REGULAR SEASON STANDINGS & LOCKED 2026 PLAYOFF / LOSER'S BRACKET SEEDING\n"
+        md += (
+            "*The 14-week regular season is officially IN THE BOOKS! All 7 playoff seeds and all 9 Loser's Bracket spots are locked. "
+            "Celebrate the #1 Seed First-Round Bye winner, the 4 Division Champions, the 3 Wild Cards, and preview BOTH the Week 15 Playoff Quarterfinals AND the Loser's Bracket (where winning earns 1st choice of next year's draft slot—usually #1 overall)!*\n\n"
+        )
+    else:
+        md = f"## 🏆 ACT 3: POST-WEEK {week_num} STANDINGS, PLAYOFF BRACKET & DIVISION RACES ({weeks_left} WEEKS LEFT)\n"
+        md += (
+            f"*Now that all 8 Week {week_num} matchups are covered, unpack the updated playoff picture with {weeks_left} regular-season weeks remaining: "
+            f"the 4 division races, head-to-head and Points-For tiebreakers, who has clinched or been eliminated, who holds the #1 First-Round Bye, Seeds #5–#7 in the Wild Card race, and the bubble teams fighting to get in.*\n\n"
+        )
+
+    # Clinched & Eliminated Roll Call (especially high-impact in Weeks 11–14!)
+    if 11 <= week_num <= 14:
+        clinched_bye = [o for o in full_seeding if seed_map[o]['clinch_status'] == 'CLINCHED #1 SEED & FIRST-ROUND BYE']
+        clinched_div = [o for o in full_seeding if seed_map[o]['clinch_status'] == 'CLINCHED DIVISION & PLAYOFFS']
+        clinched_po = [o for o in full_seeding if seed_map[o]['clinch_status'] == 'CLINCHED PLAYOFF BERTH']
+        eliminated = [o for o in full_seeding if 'ELIMINATED' in seed_map[o]['clinch_status']]
+        if clinched_bye or clinched_div or clinched_po or eliminated:
+            md += f"### 🏅 CLINCHING & ELIMINATION ROLL CALL (THROUGH WEEK {week_num})\n"
+            if clinched_bye:
+                md += f"- 🌟 **Clinched #1 Seed & First-Round Bye:** {', '.join(f'**{o}**' for o in clinched_bye)}\n"
+            if clinched_div:
+                md += f"- 👑 **Clinched Division Crown & Playoffs:** {', '.join(f'**{o}**' for o in clinched_div)}\n"
+            if clinched_po:
+                md += f"- 🎟️ **Clinched Playoff Berth:** {', '.join(f'**{o}**' for o in clinched_po)}\n"
+            if eliminated:
+                md += (
+                    f"- 🎯 **Eliminated → Headed to Loser's Bracket (Fighting for 1st Choice of Next Year's Draft Pick — Usually #1 Overall!):** "
+                    f"{', '.join(f'**{o}** (#{seed_map[o][chr(115)+chr(101)+chr(101)+chr(100)]})' for o in eliminated)}\n"
+                )
+            md += "\n"
 
     md += "### 🎟️ CURRENT 7-TEAM PLAYOFF PICTURE (IF THE REGULAR SEASON ENDED TODAY)\n"
     md += "*BFL Playoff Format: 7 teams make the playoffs in Week 15. **Seeds #1–#4** are the 4 Division Champions (with **Seed #1 earning the First-Round Bye**). **Seeds #5–#7** are the top 3 Wild Card teams across the league regardless of division (tiebreakers: Overall Record ➡️ Head-to-Head ➡️ Total Points For).*\n\n"
@@ -2183,17 +2419,33 @@ def generate_payload(season: int, week_num: int):
     is_playoffs = (week_num >= 15)
     
     if is_championship:
-        stakes_header = "🚨 CRITICAL CONTEXT: THIS IS THE WEEK 17 CHAMPIONSHIP FINALE! 🚨"
-        stakes_desc = "DO NOT talk about regular season standings, wins, or losses. This is the Super Bowl! Your entire focus MUST be on the Championship Game between the final two owners. Hype up the history, the stakes, and the pressure of hoisting The Jabroni Trophy. The other matchups are just 3rd place or consolation Toilet Bowl games."
+        stakes_header = "🚨 CRITICAL CONTEXT: THIS IS THE WEEK 17 BFL SUPER BOWL CHAMPIONSHIP & DRAFT LOTTERY FINALE! 🚨"
+        stakes_desc = (
+            "DO NOT talk about regular season standings, wins, or losses. This is Championship Week! "
+            "Lead with an epic, headline deep-dive on the **BFL Super Bowl Championship Game** for The Jabroni Trophy and 1st-place payout, "
+            "give proper respect to the **3rd Place Cash Payout Game**, AND cover the **Loser's Bracket Finals** with real stakes—remember that in the BFL, "
+            "the **winner of the Loser's Bracket gets 1st choice of what draft pick they want next season (usually #1 overall), 2nd gets 2nd choice, and it follows that exact pattern down the bracket!**"
+        )
     elif is_playoffs:
-        stakes_header = f"🚨 CRITICAL CONTEXT: WEEK {week_num} IS THE FANTASY PLAYOFFS! 🚨"
-        stakes_desc = "The regular season is over. This is a win-or-go-home playoff week. Focus on playoff survival, heartbreak, and advancing to the Championship. Ignore regular season records now."
+        round_lbl = "PLAYOFF QUARTERFINALS & LOSER'S BRACKET ROUND 1" if week_num == 15 else "PLAYOFF SEMIFINALS & LOSER'S BRACKET SEMIS"
+        stakes_header = f"🚨 CRITICAL CONTEXT: WEEK {week_num} IS THE BFL {round_lbl}! 🚨"
+        stakes_desc = (
+            f"The 14-week regular season is over. Lead with the **WINNERS_BRACKET** win-or-go-home Championship games "
+            f"(noting BFL's **NFL Dynamic Re-Seeding** where Seed #1 rests on a Week 15 Bye and faces the lowest surviving seed in Week 16 Semis). "
+            f"Then dedicate a sharp segment to the **Loser's Bracket (9 non-playoff teams)**—never call it meaningless! In the BFL, the **winner of the Loser's Bracket earns 1st choice of next year's draft slot (usually #1 overall), 2nd gets 2nd choice, and it follows that pattern down the order!**"
+        )
     elif week_num == 14:
         stakes_header = "🚨 CRITICAL CONTEXT: WEEK 14 IS THE REGULAR SEASON FINALE! 🚨"
-        stakes_desc = "This is the final week before the playoffs. Teams are fighting desperately for the 4 Division Crowns and the 3 Wild Card spots. Focus on tiebreakers, division rivalries, and teams getting eliminated from contention."
+        stakes_desc = (
+            "This is the final regular-season week! All 7 playoff spots (#1 Seed Bye, 4 Division Crowns, 3 Wild Cards) and all 9 Loser's Bracket spots are now locked in. "
+            "Highlight who clinched, who got eliminated into the Loser's Bracket (fighting for 1st choice of next year's draft pick—usually #1 overall!), and preview next week's Week 15 Quarterfinals!"
+        )
     else:
-        stakes_header = f"🚨 WEEK {week_num} MID-SEASON PIVOT POINT 🚨"
-        stakes_desc = "We have officially crossed the first month of the season. Every win and loss shapes division races, winning streaks, and playoff momentum."
+        stakes_header = f"🚨 WEEK {week_num} PLAYOFF PUSH & CLINCHING WATCH 🚨"
+        stakes_desc = (
+            "Every win and loss now shapes division crowns, the #1 Seed First-Round Bye, and the 7-team playoff cutline. "
+            "Explicitly note which teams have **clinched playoffs/divisions/Bye** versus teams mathematically **eliminated into the Loser's Bracket** (where winning earns 1st choice of next year's draft pick, usually #1 overall)."
+        )
 
     payload += "## 🎙️ HOST INSTRUCTIONS & SHOW IDENTITY\n"
     payload += "You are hosting the 'Tuesday Morning Hangover', the premier fantasy football post-game podcast for the Beasts Football League (BFL).\n"
@@ -2279,8 +2531,13 @@ def generate_payload(season: int, week_num: int):
     # so seed_map is available inside each matchup while the full Standings & Playoff Bracket
     # sections are placed AFTER all 8 matchups in Act 3 (preventing any pre-matchup spoilers!).
     seed_map, live_playoff_md = compute_live_playoff_picture(raw_data, week_num, teams, trajectories, playoff_odds)
+    playoff_bracket_md = build_bfl_playoff_bracket_summary(raw_data, week_num, teams, seed_map, matchups)
 
-    act3_standings_md = "\n" + live_playoff_md
+    if playoff_bracket_md and "\n" in live_playoff_md:
+        hdr_line, rest_md = live_playoff_md.split("\n", 1)
+        act3_standings_md = "\n" + hdr_line + "\n\n" + playoff_bracket_md + rest_md
+    else:
+        act3_standings_md = "\n" + live_playoff_md + ("\n" + playoff_bracket_md if playoff_bracket_md else "")
 
     if playoff_odds:
         act3_standings_md += f"## 🎲 10,000-SIMULATION PLAYOFF ODDS, BYE RACE & LEVERAGE STAKES (ENTERING WEEK {week_num + 1})\n"
@@ -2415,9 +2672,14 @@ def generate_payload(season: int, week_num: int):
             w_post_rec = f"{w_tr.get('overall_w', 0)}-{w_tr.get('overall_l', 0)}, Streak: {w_tr.get('streak_str', 'N/A')}"
             l_post_rec = f"{l_tr.get('overall_w', 0)}-{l_tr.get('overall_l', 0)}, Streak: {l_tr.get('streak_str', 'N/A')}"
             
-            div_tag = " [💥 DIVISIONAL RIVALRY]" if w_team.get('division') == l_team.get('division') else ""
+            div_tag = " [💥 DIVISIONAL RIVALRY]" if (week_num <= 14 and w_team.get('division') == l_team.get('division')) else ""
+            po_cls = classify_bfl_playoff_matchup(m, week_num, seed_map, raw_data.get('schedule', []), teams)
+            bracket_tag = f" [{po_cls['badge']}]" if po_cls.get('badge') else ""
+            total_m = len(matchups)
 
-            payload += f"### 🏟️ MATCHUP #{idx_m} OF 8: {w['owner']} ({w_ent_rec}) vs {l['owner']} ({l_ent_rec}){div_tag}\n"
+            payload += f"### 🏟️ MATCHUP #{idx_m} OF {total_m}: {w['owner']} ({w_ent_rec}) vs {l['owner']} ({l_ent_rec}){bracket_tag}{div_tag}\n"
+            if po_cls.get('stakes'):
+                payload += f"**Bracket Stakes ({po_cls['category'].upper()}):** {po_cls['stakes']}\n"
             payload += f"**Result:** {w['owner']} ({w['name']}, moves to {w_post_rec}) def. {l['owner']} ({l['name']}, drops to {l_post_rec})\n"
             payload += f"**Final Score:** {max(m['away_score'], m['home_score'])} to {min(m['away_score'], m['home_score'])} (Margin: {m['margin']})\n"
             payload += f"{build_completed_matchup_h2h_tidbit(w['owner'], l['owner'], h2h_through_week, season, week_num)}\n"
@@ -2431,11 +2693,17 @@ def generate_payload(season: int, week_num: int):
             l_po = playoff_odds.get(l_std, {})
             w_s = seed_map.get(w['owner'], {})
             l_s = seed_map.get(l['owner'], {})
-            if w_po and l_po:
+            if w_po and l_po and week_num <= 14:
                 payload += (
                     f"**🏆 Playoff Picture Impact:** "
                     f"**{w['owner']}** moves to **{w_s.get('role', 'Contender')}** (**{w_po['playoff_pct']}% Playoff Odds**, {w_po['div_title_pct']}% {w_team.get('division', '')} Title, {w_po['bye_pct']}% #1 Bye) | "
                     f"**{l['owner']}** sits at **{l_s.get('role', 'Chaser')}** (**{l_po['playoff_pct']}% Playoff Odds**, {l_po['div_title_pct']}% {l_team.get('division', '')} Title)\n"
+                )
+            elif week_num >= 15:
+                payload += (
+                    f"**🏆 Seed Context:** "
+                    f"**{w['owner']}** (Reg-Season Seed #{w_s.get('seed', '?')}, {w_s.get('div_name', '')}) vs "
+                    f"**{l['owner']}** (Reg-Season Seed #{l_s.get('seed', '?')}, {l_s.get('div_name', '')})\n"
                 )
             payload += "\n"
 
@@ -2618,11 +2886,44 @@ def generate_payload(season: int, week_num: int):
     # --- PREVIOUS WEEKS RECAP ---
     payload += "\n" + build_previous_weeks_chronicle(raw_data, week_num, teams)
 
-    # --- NEXT WEEK PREVIEW ---
-    if week_num < 14:
-        next_week_games = [g for g in raw_data.get('schedule', []) if g.get('matchupPeriodId') == week_num + 1]
-        if next_week_games:
-            payload += f"\n## 🔮 NEXT WEEK'S MATCHUPS (WEEK {week_num + 1} PREVIEW & PLAYOFF LEVERAGE)\n"
+    # --- NEXT WEEK PREVIEW (Regular Season + Playoff Weeks 14 -> 15 -> 16 -> 17!) ---
+    if week_num < 17:
+        next_wk = week_num + 1
+        next_week_games = [g for g in raw_data.get('schedule', []) if g.get('matchupPeriodId') == next_wk]
+        if next_wk >= 15:
+            next_title = (
+                "WEEK 15 PLAYOFF QUARTERFINALS & LOSER'S BRACKET ROUND 1" if next_wk == 15
+                else ("WEEK 16 PLAYOFF SEMIFINALS (DYNAMIC RE-SEEDING) & LOSER'S BRACKET SEMIS" if next_wk == 16
+                      else "WEEK 17 BFL SUPER BOWL CHAMPIONSHIP, 3RD PLACE PAYOUT & LOSER'S BRACKET FINALS")
+            )
+            payload += f"\n## 🔮 NEXT WEEK'S MATCHUPS ({next_title})\n"
+            payload += (
+                "*Preview the upcoming Championship Bracket matchups with full win-or-go-home hype, then preview the Loser's Bracket games "
+                "(remember: the Loser's Bracket champion earns 1st choice of next year's draft pick, usually #1 overall, and it follows that pattern down!).*\n"
+            )
+            if next_week_games:
+                # Order Winners Bracket first, Loser's Bracket second, Consolation third
+                def _nxt_tier_rank(g_obj):
+                    t = str(g_obj.get('playoffTierType', 'NONE') or 'NONE')
+                    if t == 'WINNERS_BRACKET': return 0
+                    if 'LOSER' in t: return 1
+                    return 2
+                for g in sorted(next_week_games, key=_nxt_tier_rank):
+                    away_id = g.get('away', {}).get('teamId')
+                    home_id = g.get('home', {}).get('teamId')
+                    if away_id and home_id and away_id in teams and home_id in teams:
+                        a_name = teams[away_id]['owner']
+                        h_name = teams[home_id]['owner']
+                        t_raw = str(g.get('playoffTierType', 'NONE') or 'NONE')
+                        t_lbl = "🏆 WINNERS BRACKET" if t_raw == "WINNERS_BRACKET" else ("🎯 LOSER'S BRACKET (DRAFT PICK CHOICE)" if "LOSER" in t_raw else "🥉 PLAYOFF CONSOLATION")
+                        a_seed = seed_map.get(a_name, {}).get('seed', '?')
+                        h_seed = seed_map.get(h_name, {}).get('seed', '?')
+                        h2h_note = build_upcoming_matchup_h2h_tidbit(a_name, h_name, h2h_through_week, season)
+                        payload += f"- **[{t_lbl}]** Seed #{a_seed} **{a_name}** vs Seed #{h_seed} **{h_name}** — {h2h_note}\n"
+            else:
+                payload += "- *(ESPN finalizes the exact Week " + str(next_wk) + " bracket pairings after Tuesday stat corrections — preview the advancing seeds above using NFL Dynamic Re-Seeding: Seed #1 faces the lowest surviving Quarterfinal winner in Week 16!)*\n"
+        elif next_week_games:
+            payload += f"\n## 🔮 NEXT WEEK'S MATCHUPS (WEEK {next_wk} PREVIEW & PLAYOFF LEVERAGE)\n"
             payload += "*Preview these key matchups in Act 3 and highlight the massive Win/Loss Playoff Leverage swings at stake:*\n"
             for g in next_week_games:
                 away_id = g.get('away', {}).get('teamId')

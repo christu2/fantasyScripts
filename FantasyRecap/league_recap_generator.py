@@ -243,6 +243,7 @@ def analyze_week(data, week_num: int):
             'top_scorer': max(home_starters, key=lambda x: x['pts']) if home_starters else None
         }
         
+        tier = str(g.get('playoffTierType', 'NONE') or 'NONE')
         matchups.append({
             'away': teams[away_id],
             'home': teams[home_id],
@@ -254,8 +255,25 @@ def analyze_week(data, week_num: int):
             'away_eff': away_eff,
             'home_eff': home_eff,
             'away_lost': away_lost,
-            'home_lost': home_lost
+            'home_lost': home_lost,
+            'playoff_tier': tier,
+            'is_winners_bracket': tier == 'WINNERS_BRACKET',
+            'is_losers_bracket': ('LOSER' in tier or tier == 'LOSERS_CONSOLATION_LADDER'),
+            'is_winners_consolation': tier == 'WINNERS_CONSOLATION_LADDER',
         })
+
+    # In playoff weeks (Weeks 15–17), order Championship Winners Bracket first,
+    # Loser's Bracket (next year's draft pick choice!) second, and 3rd/5th place consolation third.
+    if week_num >= 15:
+        def _tier_sort_key(m):
+            if m.get('is_winners_bracket'):
+                return 0
+            if m.get('is_losers_bracket'):
+                return 1
+            if m.get('is_winners_consolation'):
+                return 2
+            return 3
+        matchups.sort(key=_tier_sort_key)
         
     # All-Play Record: Compare each team's score against all other 15 teams
     all_scores = sorted([(tid, perf['score']) for tid, perf in team_performances.items()], key=lambda x: x[1], reverse=True)

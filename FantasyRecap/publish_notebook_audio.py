@@ -30,6 +30,9 @@ def publish_notebook_audio(
     edit_thread_id: str = "",
     update_rss: bool = False,
     rss_base_url: str = "",
+    title_override: str = "",
+    edition_label: str = "NotebookLM",
+    rss_feed_url: str = "",
 ):
     print(f"🎙️ BFL AUDIO COMPILER (NotebookLM Edition) - Week {week_num}, {season}")
     
@@ -104,12 +107,15 @@ def publish_notebook_audio(
     # 3. Discord Upload or In-Place Edit
     webhook = os.getenv("DISCORD_WEBHOOK_PODCAST")
     if webhook:
-        thread_title = f"☕ BFL Tuesday Hangover (NotebookLM): Week {week_num} [{season}]"
+        icon = "🏆" if week_num >= 15 else "☕"
+        thread_title = title_override or f"{icon} BFL Tuesday Hangover ({edition_label}): Week {week_num} [{season}]"
         notes_str = f"📝 **Episode Notes:**\n{notes}\n\n" if notes else ""
+        eff_rss_url = rss_feed_url or (rss_info["feed_url"] if rss_info else "")
         rss_line = ""
-        if rss_info and "example.com" not in rss_info["feed_url"]:
-            rss_line = f"📡 **Apple Podcasts / Spotify Private RSS:** {rss_info['feed_url']}\n\n"
-        content_body = f"🏆 **BFL TUESDAY MORNING HANGOVER (NOTEBOOK LM EDITION)**\n\n⏱️ **Duration:** `{mins}m {secs}s`\n\n{notes_str}{rss_line}🎧 Listen to the Week {week_num} Recap below: 👇"
+        if eff_rss_url and "example.com" not in eff_rss_url:
+            rss_line = f"📡 **Apple Podcasts / Spotify Private RSS:** {eff_rss_url}\n\n"
+        banner_head = title_override.upper() if title_override else f"BFL TUESDAY MORNING HANGOVER ({edition_label.upper()} EDITION)"
+        content_body = f"🏆 **{banner_head}**\n\n⏱️ **Duration:** `{mins}m {secs}s`\n\n{notes_str}{rss_line}🎧 Listen to the Week {week_num} Recap below: 👇"
 
         with open(compressed_audio_path, 'rb') as f_mp3:
             files = {
