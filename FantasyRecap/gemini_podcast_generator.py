@@ -1163,6 +1163,23 @@ def pcm_chunks_to_wav(pcm_chunks: List[Tuple[bytes, int]], wav_path: Path, pause
     return wav_path
 
 
+def _find_ffmpeg() -> Optional[str]:
+    """Resolves `ffmpeg` even under stripped cron environments (e.g. macOS Homebrew `/opt/homebrew/bin/ffmpeg`)."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for cand in (
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/opt/local/bin/ffmpeg",
+        "/opt/miniconda3/bin/ffmpeg",
+        "/usr/bin/ffmpeg",
+    ):
+        if Path(cand).is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def _two_pass_linear_normalize_wav(
     in_wav: Path,
     out_wav: Path,
@@ -1180,11 +1197,14 @@ def _two_pass_linear_normalize_wav(
     cause vinyl-like warble), two-pass linear normalization measures the exact LUFS
     first and applies one clean constant gain + true-peak ceiling.
     """
+    ffmpeg_bin = _find_ffmpeg()
+    if not ffmpeg_bin:
+        raise RuntimeError("ffmpeg not found on PATH; cannot normalize WAV.")
     # High-pass removes sub-bass rumble; 9.8 kHz gentle low-pass tames harsh 8-12 kHz Nyquist
     # neural-vocoder buzz/aliasing on 24 kHz TTS audio without dulling voice clarity.
     pre_chain = "highpass=f=65,lowpass=f=9800" + (",afftdn=nf=-28" if denoise else "")
     pass1_cmd = [
-        "ffmpeg", "-y", "-i", str(in_wav),
+        ffmpeg_bin, "-y", "-i", str(in_wav),
         "-af", f"{pre_chain},loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:print_format=json",
         "-f", "null", "-",
     ]
@@ -1213,7 +1233,7 @@ def _two_pass_linear_normalize_wav(
         ln_filter = pre_chain
 
     pass2_cmd = [
-        "ffmpeg", "-y", "-i", str(in_wav),
+        ffmpeg_bin, "-y", "-i", str(in_wav),
         "-af", ln_filter,
         "-ar", str(sample_rate),
         "-ac", str(channels),
@@ -1224,7 +1244,7 @@ def _two_pass_linear_normalize_wav(
     if p2.returncode != 0:
         # Clean fallback without loudnorm if needed
         fallback = [
-            "ffmpeg", "-y", "-i", str(in_wav),
+            ffmpeg_bin, "-y", "-i", str(in_wav),
             "-ar", str(sample_rate), "-ac", str(channels), "-c:a", "pcm_s16le", str(out_wav),
         ]
         p3 = subprocess.run(fallback, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -1235,8 +1255,11 @@ def _two_pass_linear_normalize_wav(
 
 def _load_audio_as_stereo_f32(audio_path: Path, sample_rate: int = 44100) -> np.ndarray:
     """Loads any `.wav`/`.mp3`/`.m4a` asset as float32 stereo PCM `shape=(N, 2)` via FFmpeg."""
+    ffmpeg_bin = _find_ffmpeg()
+    if not ffmpeg_bin:
+        raise RuntimeError("ffmpeg not found on PATH; cannot decode audio asset.")
     cmd = [
-        "ffmpeg", "-y", "-i", str(audio_path),
+        ffmpeg_bin, "-y", "-i", str(audio_path),
         "-ar", str(sample_rate), "-ac", "2",
         "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1",
     ]
@@ -1269,7 +1292,8 @@ def assemble_packaged_episode(
     """
     if not pcm_chunks:
         raise ValueError("No PCM audio chunks provided.")
-    if not shutil.which("ffmpeg"):
+    ffmpeg_bin = _find_ffmpeg()
+    if not ffmpeg_bin:
         raise RuntimeError("ffmpeg not found on PATH; cannot master MP3.")
 
     sr_out = 44100
@@ -1364,7 +1388,7 @@ def assemble_packaged_episode(
             wf.writeframes(pcm16.tobytes())
 
         enc_cmd = [
-            "ffmpeg", "-y",
+            ffmpeg_bin, "-y",
             "-i", str(master_wav),
             "-ar", str(sr_out),
             "-ac", "2",
@@ -1382,14 +1406,15 @@ def assemble_packaged_episode(
 def master_wav_to_mp3(wav_path: Path, mp3_path: Path, bitrate: str = "128k") -> Path:
     """Applies two-pass linear podcast loudness normalization and encodes a broadcast MP3 via FFmpeg."""
     mp3_path.parent.mkdir(parents=True, exist_ok=True)
-    if not shutil.which("ffmpeg"):
+    ffmpeg_bin = _find_ffmpeg()
+    if not ffmpeg_bin:
         raise RuntimeError("ffmpeg not found on PATH; cannot encode MP3.")
 
     with tempfile.TemporaryDirectory() as tmpdir:
         norm_wav = Path(tmpdir) / "norm.wav"
         _two_pass_linear_normalize_wav(wav_path, norm_wav, sample_rate=44100, channels=2)
         cmd = [
-            "ffmpeg", "-y",
+            ffmpeg_bin, "-y",
             "-i", str(norm_wav),
             "-ar", "44100",
             "-ac", "2",

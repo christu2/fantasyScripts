@@ -154,9 +154,17 @@ def is_lock_active() -> bool:
 
 def run_py_script(args_list: list, label: str) -> bool:
     print(f"🚀 [{datetime.now(CT_TZ).strftime('%a %m/%d %I:%M:%S %p CT')}] Running {label}: {' '.join(args_list)}")
+    # Ensure stripped cron PATH still finds Homebrew/Conda CLI tools (`ffmpeg`, `gcloud`, etc.)
+    env = os.environ.copy()
+    extra_bins = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/miniconda3/bin"]
+    cur_path = env.get("PATH", "")
+    missing = [b for b in extra_bins if b not in cur_path.split(":")]
+    if missing:
+        env["PATH"] = ":".join(missing + ([cur_path] if cur_path else []))
     res = subprocess.run(
         [sys.executable] + args_list,
         cwd=str(SCRIPT_DIR),
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -344,6 +352,8 @@ def check_and_run_orchestrator(override_season: int = None, override_week: int =
                 )
                 if ok_pod_pub:
                     st["tuesday_podcast_published"] = True
+                    # Ensure the Hub re-deploys after podcast publish so the Podcast tab picks up the new episode
+                    st["tuesday_hub_deployed"] = False
                     save_scheduler_state(season, week, st)
 
             if not st.get("tuesday_hub_deployed"):
