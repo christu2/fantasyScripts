@@ -425,6 +425,7 @@ CRITICAL WRITING RULES FOR LIFELIKE SPORTS-RADIO BANTER:
      * A live contender actually on the doorstep of their **first-ever playoff berth**, snapping a **multi-year playoff or playoff-win drought**, or chasing an **elusive first-ever Division Title**.
      * A team whose odds **actually just shifted sharply THIS week** (a real late-season collapse, a miracle surge, a clinch, or an elimination that ends a defending champ's repeat bid).
    - If a past champion or drought team IS eliminated or `< 15%` odds, acknowledge that reality honestly (eliminated / spoiler / fighting for #1 draft-pick choice in the Loser's Bracket)—never pretend they're threatening for a ring!
+   - **SPRINKLE OBSCURE 18-YEAR BFL GEMS (`💎 Obscure Tidbit` / `💎 Obscure H2H`):** Whenever a matchup or standings entry has a cool verified historical quirk (e.g., someone who has almost never finished last in a division flirting with cellar territory, a snapped 4-game H2H hex, a career-best win pace, or a historic defending-champ hangover), drop it casually like true league-historian insiders ("Wait—do you know he's only finished last in a division ONCE in eighteen years?!"). Keep it organic—don't force trivia into every game, only drop the gems that genuinely hit!
 """
 
     if length_mode == "sample":

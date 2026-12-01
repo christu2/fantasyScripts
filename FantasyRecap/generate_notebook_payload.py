@@ -1512,6 +1512,7 @@ def build_bfl_legacy_stakes_profiles(
     seed_map: dict,
     db_path: Path = None,
     hub_data_path: Path = None,
+    current_season_stats: dict = None,
 ) -> tuple:
     """
     Mines the 18-year BFL SQLite database (`live_state/bfl_history.db`), `BFL_CHAMPIONSHIPS`,
@@ -1581,7 +1582,7 @@ def build_bfl_legacy_stakes_profiles(
         except Exception:
             pass
 
-        # All-time H2H Playoff meetings between any two owners (prior seasons + completed rounds)
+        # All-time H2H Playoff meetings + recent H2H game sequences (for active streaks / hex-snaps!)
         po_rows = cur.execute(
             "SELECT season, week, owner, opp_owner, score, opp_score, win FROM games WHERE is_playoffs = 1 AND season < ? ORDER BY season, week",
             (season,),
@@ -1600,15 +1601,72 @@ def build_bfl_legacy_stakes_profiles(
                     "lo": round(min(float(sc), float(osc)), 2),
                 })
 
+        # Prior H2H sequences (strictly BEFORE current season's `week_num`) so we can flag
+        # active 4+ game H2H winning streaks or snapped 3+ game H2H losing skids!
+        h2h_prior_seq: dict = {}
+        seq_rows = cur.execute(
+            "SELECT season, week, owner, opp_owner, win FROM games "
+            "WHERE (season < ?) OR (season = ? AND week < ?) ORDER BY season, week",
+            (season, season, week_num),
+        ).fetchall()
+        for s_yr, wk_g, own, opp, win in seq_rows:
+            if own < opp:
+                w_nm = own if int(win) == 1 else opp
+                h2h_prior_seq.setdefault((own, opp), []).append((int(s_yr), int(wk_g), w_nm))
+
+        # Precompute worst defending-champ follow-up season in BFL history
+        worst_def_champ = None
+        try:
+            def_rows = cur.execute(
+                """
+                SELECT c.season, c.owner, n.wins, n.losses, n.final_rank
+                FROM team_seasons c
+                JOIN team_seasons n ON n.owner = c.owner AND n.season = c.season + 1
+                WHERE c.won_championship = 1 AND n.season < ?
+                ORDER BY n.wins ASC, n.final_rank DESC
+                LIMIT 1
+                """,
+                (season,),
+            ).fetchone()
+            if def_rows:
+                worst_def_champ = {
+                    "champ_yr": int(def_rows[0]),
+                    "owner": def_rows[1],
+                    "next_w": int(def_rows[2]),
+                    "next_l": int(def_rows[3]),
+                    "next_rk": int(def_rows[4]),
+                }
+        except Exception:
+            pass
+
+        # Precompute league-wide ringless career wins/div-titles leaders (< season)
+        ringless_wins_leader = None
+        try:
+            rl_row = cur.execute(
+                """
+                SELECT owner, SUM(wins) AS tw, SUM(won_division) AS td, COUNT(*) AS yrs
+                FROM team_seasons WHERE season < ?
+                GROUP BY owner HAVING SUM(won_championship) = 0
+                ORDER BY tw DESC LIMIT 1
+                """,
+                (season,),
+            ).fetchone()
+            if rl_row:
+                ringless_wins_leader = (rl_row[0], int(rl_row[1]), int(rl_row[2]), int(rl_row[3]))
+        except Exception:
+            pass
+
         active_owners = [
             r[0] for r in cur.execute("SELECT DISTINCT owner FROM team_seasons WHERE season = ? ORDER BY owner", (season,)).fetchall()
         ]
         if not active_owners:
             active_owners = list(seed_map.keys())
 
+        cur_stats_map = current_season_stats or {}
+
         for own in active_owners:
             hist = cur.execute(
-                "SELECT season, wins, losses, final_rank, made_playoffs, won_division, won_championship, runner_up "
+                "SELECT season, wins, losses, final_rank, made_playoffs, won_division, won_championship, runner_up, division_rank, points_for "
                 "FROM team_seasons WHERE owner = ? AND season < ? ORDER BY season",
                 (own, season),
             ).fetchall()
@@ -1616,6 +1674,16 @@ def build_bfl_legacy_stakes_profiles(
             ring_yrs = [int(r[0]) for r in hist if int(r[6] or 0) == 1]
             div_yrs = [int(r[0]) for r in hist if int(r[5] or 0) == 1]
             po_yrs = [int(r[0]) for r in hist if int(r[4] or 0) == 1]
+            div4_yrs = [int(r[0]) for r in hist if int(r[8] or 0) >= 4]
+            rk16_yrs = [int(r[0]) for r in hist if int(r[3] or 0) >= 16]
+            worst_prior_rk = max((int(r[3] or 0) for r in hist), default=0)
+            best_prior_w = max((int(r[1] or 0) for r in hist), default=0)
+            best_prior_w_yr = max((int(r[0]) for r in hist if int(r[1] or 0) == best_prior_w), default=0) if hist else 0
+            best_prior_ppg = max(
+                (float(r[9] or 0.0) / max(1, int(r[1] or 0) + int(r[2] or 0)) for r in hist),
+                default=0.0,
+            )
+            total_prior_w = sum(int(r[1] or 0) for r in hist)
             po_w, po_l = cur.execute(
                 "SELECT COALESCE(SUM(win),0), COALESCE(SUM(1-win),0) FROM games WHERE owner = ? AND is_playoffs = 1 AND season < ?",
                 (own, season),
@@ -1752,10 +1820,48 @@ def build_bfl_legacy_stakes_profiles(
                     elif trough_po <= 30.0 and cur_po_pct >= 55.0 and (cur_po_pct - trough_po) >= 35.0 and wk_delta >= 5.0:
                         hooks.append(f"Riding a miracle late-season surge (climbed from {trough_po:.1f}% mid-season odds up to {cur_po_pct:.1f}%)")
 
-            # 5. Recent 3-season arc (`season-3 .. season-1`)
+            # 5. Obscure 18-Year Historical Tidbits (ONLY surfaced when actually happening/trending RIGHT NOW!)
+            tidbits = []
+            c_st = cur_stats_map.get(own, {})
+            c_wins = c_st.get("wins")
+            c_losses = c_st.get("losses")
+            c_ppg = c_st.get("ppg")
+            c_div_rk = c_st.get("div_rank")
+            c_seed_now = c_st.get("seed", cur_seed)
+            if yrs_prior >= 4:
+                # Division-cellar rarity (e.g. never finished last in a division, or only once in 17–18 yrs!)
+                if c_div_rk == 4:
+                    if len(div4_yrs) == 0:
+                        tidbits.append(f"Has NEVER finished last in a division in {yrs_prior} BFL seasons — currently trending toward a franchise first")
+                    elif len(div4_yrs) == 1 and yrs_prior >= 12:
+                        tidbits.append(f"Has finished last in a division only ONCE in {yrs_prior} seasons ({div4_yrs[0]}) — flirting with rare cellar territory")
+                # Dead-last #16 overall rarity
+                if c_seed_now in (15, 16) and len(rk16_yrs) == 0 and yrs_prior >= 8:
+                    tidbits.append(f"Has NEVER finished dead last (#16) in {yrs_prior} BFL seasons (previous career worst: #{worst_prior_rk})")
+                # Defending champion historic hangover watch
+                if ring_yrs and max(ring_yrs) == season - 1 and worst_def_champ and (is_eliminated or (c_wins is not None and c_wins <= 5 and week_num >= 10)):
+                    tidbits.append(
+                        f"Defending {season - 1} champ threatening one of the roughest title defenses in BFL history "
+                        f"(worst ever: {worst_def_champ['champ_yr']} champ {worst_def_champ['owner']} went {worst_def_champ['next_w']}-{worst_def_champ['next_l']}, #{worst_def_champ['next_rk']} in {worst_def_champ['champ_yr'] + 1})"
+                    )
+                # Career-best win total / scoring pace
+                if c_wins is not None and best_prior_w > 0 and week_num >= 9:
+                    if c_wins > best_prior_w:
+                        tidbits.append(f"Already set a new career-high {c_wins} wins (previous best across {yrs_prior} seasons: {best_prior_w}W in {best_prior_w_yr})")
+                    elif c_wins == best_prior_w and week_num <= 13:
+                        tidbits.append(f"Already tied their career-high {best_prior_w} wins (set in {best_prior_w_yr}) with {14 - week_num} regular-season week{'s' if (14 - week_num) != 1 else ''} still to play")
+                    elif c_wins == best_prior_w - 1 and week_num <= 12 and is_contender:
+                        tidbits.append(f"One win shy of tying their all-time career-high {best_prior_w}-win season ({best_prior_w_yr}) across {yrs_prior} years")
+                if c_ppg is not None and best_prior_ppg > 0 and week_num >= 9 and (c_ppg - best_prior_ppg) >= 2.5 and is_contender:
+                    tidbits.append(f"Averaging {c_ppg:.1f} PPG — on pace for the highest-scoring season of their {yrs_prior}-year BFL career (previous best: {best_prior_ppg:.1f} PPG)")
+                # All-time ringless career wins/division-title quirk (live contenders only)
+                if is_contender and ringless_wins_leader and own == ringless_wins_leader[0]:
+                    tidbits.append(f"Holds the BFL record for most career wins ({ringless_wins_leader[1]}) and division crowns ({ringless_wins_leader[2]}) without a championship ring")
+
+            # 6. Recent 3-season arc (`season-3 .. season-1`)
             recent3 = hist[-3:]
             arc_parts = []
-            for r_s, r_w, r_l, r_rk, r_po, _r_div, r_ch, r_ru in recent3:
+            for r_s, r_w, r_l, r_rk, r_po, _r_div, r_ch, r_ru, _r_dr, _r_pf in recent3:
                 tag = "Champ" if r_ch else ("Runner-Up" if r_ru else ("Playoffs" if r_po else f"#{r_rk}"))
                 arc_parts.append(f"{r_s}: {r_w}-{r_l} ({tag})")
             arc_str = " → ".join(arc_parts)
@@ -1775,7 +1881,9 @@ def build_bfl_legacy_stakes_profiles(
                 "cur_po_pct": cur_po_pct,
                 "cur_record": cur_record,
                 "hooks": hooks,
+                "tidbits": tidbits,
             }
+        playoff_h2h["__h2h_prior_seq__"] = h2h_prior_seq
         conn.close()
     except Exception as exc:
         print(f"⚠️ Legacy stakes DB lookup skipped: {exc}")
@@ -1798,7 +1906,8 @@ def build_bfl_legacy_stakes_profiles(
         rec_bit = f"{prof['cur_record']}, " if prof.get("cur_record") else ""
         odds_bit = f" ({rec_bit}{prof['cur_po_pct']:.1f}% PO odds)" if week_num <= 14 and playoff_odds else (f" ({prof['cur_record']})" if prof.get("cur_record") else "")
         arc_note = f" | *Last 3 Seasons:* {prof['recent_3yr_arc']}" if prof["recent_3yr_arc"] else ""
-        act3_lines.append(f"- **#{seed_num} {own}{odds_bit}:** {' • '.join(prof['hooks'])}{arc_note}")
+        tidbit_note = f" | *💎 Obscure Tidbit:* {prof['tidbits'][0]}" if prof.get("tidbits") else ""
+        act3_lines.append(f"- **#{seed_num} {own}{odds_bit}:** {' • '.join(prof['hooks'])}{tidbit_note}{arc_note}")
 
     dead_owners = [
         o for o in owner_legacy
@@ -1810,7 +1919,8 @@ def build_bfl_legacy_stakes_profiles(
         for own in dead_owners:
             prof = owner_legacy[own]
             rec_bit = f"{prof['cur_record']}, " if prof.get("cur_record") else ""
-            act3_lines.append(f"- **{own} ({rec_bit}{prof['cur_po_pct']:.1f}% PO odds):** {' • '.join(prof['hooks'])}")
+            tidbit_note = f" | *💎 Obscure Tidbit:* {prof['tidbits'][0]}" if prof.get("tidbits") else ""
+            act3_lines.append(f"- **{own} ({rec_bit}{prof['cur_po_pct']:.1f}% PO odds):** {' • '.join(prof['hooks'])}{tidbit_note}")
 
     return owner_legacy, playoff_h2h, "\n".join(act3_lines) + "\n\n"
 
@@ -1821,14 +1931,15 @@ def format_matchup_legacy_block(
     owner_legacy: dict,
     playoff_h2h: dict,
 ) -> str:
-    """Formats concise, emotionally-charged legacy stakes + past playoff revenge history for a single matchup."""
+    """Formats concise, emotionally-charged legacy stakes, obscure 18-year tidbits & past playoff/H2H streak history for a single matchup."""
     lines = []
     for own in (w_owner, l_owner):
         prof = owner_legacy.get(own)
         if not prof or not prof.get("hooks"):
             continue
         arc = f" (Last 3 yrs: {prof['recent_3yr_arc']})" if prof.get("recent_3yr_arc") else ""
-        lines.append(f"- **{own} Legacy:** {'; '.join(prof['hooks'][:3])}{arc}")
+        tb = f" | 💎 Obscure Tidbit: {prof['tidbits'][0]}" if prof.get("tidbits") else ""
+        lines.append(f"- **{own} Legacy:** {'; '.join(prof['hooks'][:3])}{tb}{arc}")
 
     pair_k = tuple(sorted([w_owner, l_owner]))
     po_meetings = playoff_h2h.get(pair_k, [])
@@ -1836,9 +1947,26 @@ def format_matchup_legacy_block(
         summary_bits = [f"{g['season']} Wk {g['week']}: {g['winner']} def. {g['loser']} ({g['hi']:.1f}–{g['lo']:.1f})" for g in po_meetings[-4:]]
         lines.append(f"- **⚔️ Postseason History Between Them ({len(po_meetings)} prior playoff meeting{'s' if len(po_meetings) != 1 else ''}):** {' | '.join(summary_bits)}")
 
+    # Active H2H win/loss streak entering THIS matchup (e.g., snapped a 4-game losing skid or won 5 straight!)
+    prior_seq = (playoff_h2h.get("__h2h_prior_seq__") or {}).get(pair_k, [])
+    if len(prior_seq) >= 3:
+        last_w = prior_seq[-1][2]
+        streak = 0
+        since_yr = prior_seq[-1][0]
+        for s_yr, _wk_g, g_w in reversed(prior_seq):
+            if g_w == last_w:
+                streak += 1
+                since_yr = s_yr
+            else:
+                break
+        if last_w == l_owner and streak >= 3:
+            lines.append(f"- **💎 Obscure H2H Hex Snapped:** {w_owner} just snapped a {streak}-game losing streak against {l_owner} (first win over them since before {since_yr}!)")
+        elif last_w == w_owner and streak >= 3:
+            lines.append(f"- **💎 Obscure H2H Dominance:** {w_owner} has now won {streak + 1} straight head-to-head games over {l_owner} dating back to {since_yr}!")
+
     if not lines:
         return ""
-    return "**📜 Legacy, Droughts & Emotional Stakes (LEAD WITH THE HUMAN STORY!):**\n" + "\n".join(lines) + "\n\n"
+    return "**📜 Legacy, Droughts & Obscure History (ANCHOR TO THIS WEEK'S STAKES!):**\n" + "\n".join(lines) + "\n\n"
 
 
 def classify_bfl_clinch_status(week_num: int, seed_idx: int, po_info: dict) -> str:
@@ -2877,7 +3005,27 @@ def generate_payload(season: int, week_num: int):
     # so seed_map is available inside each matchup while the full Standings & Playoff Bracket
     # sections are placed AFTER all 8 matchups in Act 3 (preventing any pre-matchup spoilers!).
     seed_map, live_playoff_md = compute_live_playoff_picture(raw_data, week_num, teams, trajectories, playoff_odds)
-    owner_legacy, playoff_h2h, act3_legacy_md = build_bfl_legacy_stakes_profiles(season, week_num, playoff_odds, seed_map)
+    # Build live division ranks & current-season pace stats for obscure 18-year tidbits
+    _div_groups: dict = {}
+    for _tid, _t in teams.items():
+        _tr = trajectories.get(_tid, {})
+        _div_groups.setdefault(_t.get("division", ""), []).append(
+            (_t["owner"], int(_tr.get("overall_w", 0)), int(_tr.get("overall_l", 0)), float(_tr.get("points_for", 0.0)))
+        )
+    current_season_stats: dict = {}
+    for _div_nm, _entries in _div_groups.items():
+        _entries.sort(key=lambda x: (-x[1], -x[3]))
+        for _drk, (_own_d, _w_d, _l_d, _pf_d) in enumerate(_entries, 1):
+            current_season_stats[_own_d] = {
+                "wins": _w_d,
+                "losses": _l_d,
+                "ppg": round(_pf_d / max(1, week_num), 2),
+                "div_rank": _drk,
+                "seed": (seed_map.get(_own_d) or {}).get("seed", 99),
+            }
+    owner_legacy, playoff_h2h, act3_legacy_md = build_bfl_legacy_stakes_profiles(
+        season, week_num, playoff_odds, seed_map, current_season_stats=current_season_stats
+    )
     playoff_bracket_md = build_bfl_playoff_bracket_summary(raw_data, week_num, teams, seed_map, matchups)
 
     if playoff_bracket_md and "\n" in live_playoff_md:
