@@ -151,6 +151,10 @@ def build_rss_xml(
     art = artwork_url or os.getenv("PODCAST_ARTWORK_URL", "").strip()
     if art:
         ET.SubElement(channel, f"{{{ITUNES_NS}}}image", {"href": art})
+        std_img = ET.SubElement(channel, "image")
+        ET.SubElement(std_img, "url").text = art
+        ET.SubElement(std_img, "title").text = meta.get("title", "BFL Tuesday Morning Hangover")
+        ET.SubElement(std_img, "link").text = clean_base
 
     # Newest episodes first
     ordered = sorted(
@@ -270,6 +274,19 @@ def sync_rss_to_gcs(
                 credentials_path=credentials_path,
             )
 
+    for cover_name, ctype in (("cover.jpg", "image/jpeg"), ("cover.png", "image/png")):
+        cover_local = rss_dir / cover_name
+        if cover_local.exists():
+            uploaded["artwork_url"] = upload_file_to_gcs(
+                cover_local,
+                bucket,
+                cover_name,
+                content_type=ctype,
+                cache_control="public, max-age=86400",
+                credentials_path=credentials_path,
+            )
+            break
+
     feed_local = rss_dir / "feed.xml"
     if feed_local.exists():
         uploaded["feed_url"] = upload_file_to_gcs(
@@ -350,7 +367,14 @@ def add_episode_to_rss(
     catalog.append(entry)
     save_catalog(catalog, catalog_path)
 
-    xml_str = build_rss_xml(catalog, eff_base)
+    auto_art = os.getenv("PODCAST_ARTWORK_URL", "").strip()
+    if not auto_art:
+        for cover_name in ("cover.jpg", "cover.png"):
+            if (rss_dir / cover_name).exists():
+                auto_art = f"{eff_base}/{cover_name}"
+                break
+
+    xml_str = build_rss_xml(catalog, eff_base, artwork_url=auto_art)
     feed_path.parent.mkdir(parents=True, exist_ok=True)
     feed_path.write_text(xml_str, encoding="utf-8")
 
@@ -394,7 +418,13 @@ def main():
 
     if args.rebuild:
         catalog = load_catalog()
-        xml_str = build_rss_xml(catalog, eff_base)
+        auto_art = os.getenv("PODCAST_ARTWORK_URL", "").strip()
+        if not auto_art:
+            for cover_name in ("cover.jpg", "cover.png"):
+                if (RSS_DIR / cover_name).exists():
+                    auto_art = f"{eff_base}/{cover_name}"
+                    break
+        xml_str = build_rss_xml(catalog, eff_base, artwork_url=auto_art)
         FEED_PATH.parent.mkdir(parents=True, exist_ok=True)
         FEED_PATH.write_text(xml_str, encoding="utf-8")
         print(f"✅ Rebuilt {FEED_PATH} ({len(catalog)} episodes) for {eff_base}/feed.xml")
