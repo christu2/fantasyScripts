@@ -559,6 +559,36 @@ class TestProcessLockAndRSSBuilder(unittest.TestCase):
             self.assertIn("LIVE CONTENDER LEGACY", md)
             self.assertIn("Eliminated / Longshots", md)
 
+    def test_trailing_contraction_guard_and_previous_episode_memory(self):
+        from FantasyRecap.gemini_podcast_generator import (
+            apply_phonetics,
+            build_previous_episodes_memory,
+        )
+
+        # 1. Clause-ending "we are" / "he is" MUST NOT become awkward "we're." / "he's."
+        self.assertEqual(apply_phonetics("Here we are, buddy."), "Here we are, buddy.")
+        self.assertEqual(apply_phonetics("People forget how consistent he is."), "People forget how consistent he is.")
+        self.assertEqual(apply_phonetics("We are live right now and he is rolling."), "We're live right now and he's rolling.")
+
+        # 2. Previous-episode memory pulls bold picks & already-aired historical facts cleanly
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = Path(tmpdir)
+            (td / "gemini_script_week_11_2026_deep.txt").write_text(
+                "Chris: In fourteen seasons in the BFL, Ray has never finished dead last.\n"
+                "Dave: And Tommy has 112 career wins and 7 division titles without a single championship banner.\n"
+                "Chris: Alright, bold picks for Week 12! Who do you have in Tommy versus Dan?\n"
+                "Dave: Give me Dan! And my Upset of the Week is Ray shocking AMO.\n"
+                "Chris: Good luck on the waiver wire, BFL!\n",
+                encoding="utf-8",
+            )
+            mem = build_previous_episodes_memory(2026, 12, output_dir=td, lookback=2)
+            self.assertIn("EPISODIC CONTINUITY & ANTI-REPETITION MEMORY", mem)
+            self.assertIn("Upset of the Week is Ray shocking AMO", mem)
+            self.assertIn("never finished dead last", mem)
+            self.assertIn("112 career wins", mem)
+            # Week 1 returns empty cleanly
+            self.assertEqual(build_previous_episodes_memory(2026, 1, output_dir=td), "")
+
 
 if __name__ == "__main__":
     unittest.main()

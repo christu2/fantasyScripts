@@ -85,28 +85,30 @@ PHONETIC_REPLACEMENTS = [
 ]
 
 # Deterministic spoken-English contractions so TTS never sounds stiff ("Let us", "I am", "That is")
+# NOTE: Subject+verb contractions require a following word (`(?=\s+[A-Za-z0-9])`) so we NEVER produce
+# awkward clause-ending contractions like "Here we're." or "how consistent he's."!
 CONTRACTION_REPLACEMENTS = [
-    (r"\bLet us\b", "Let's"),
-    (r"\blet us\b", "let's"),
-    (r"\bI am\b", "I'm"),
-    (r"\bWe are\b", "We're"),
-    (r"\bwe are\b", "we're"),
+    (r"\bLet us\b(?=\s+[A-Za-z0-9])", "Let's"),
+    (r"\blet us\b(?=\s+[A-Za-z0-9])", "let's"),
+    (r"\bI am\b(?=\s+[A-Za-z0-9])", "I'm"),
+    (r"\bWe are\b(?=\s+[A-Za-z0-9])", "We're"),
+    (r"\bwe are\b(?=\s+[A-Za-z0-9])", "we're"),
     (r"\bWe have got\b", "We've got"),
     (r"\bwe have got\b", "we've got"),
     (r"\bYou have got\b", "You've got"),
     (r"\byou have got\b", "you've got"),
-    (r"\bThat is\b", "That's"),
-    (r"\bthat is\b", "that's"),
-    (r"\bIt is\b", "It's"),
-    (r"\bit is\b", "it's"),
-    (r"\bHe is\b", "He's"),
-    (r"\bhe is\b", "he's"),
-    (r"\bShe is\b", "She's"),
-    (r"\bshe is\b", "she's"),
-    (r"\bThey are\b", "They're"),
-    (r"\bthey are\b", "they're"),
-    (r"\bYou are\b", "You're"),
-    (r"\byou are\b", "you're"),
+    (r"\bThat is\b(?=\s+[A-Za-z0-9])", "That's"),
+    (r"\bthat is\b(?=\s+[A-Za-z0-9])", "that's"),
+    (r"\bIt is\b(?=\s+[A-Za-z0-9])", "It's"),
+    (r"\bit is\b(?=\s+[A-Za-z0-9])", "it's"),
+    (r"\bHe is\b(?=\s+[A-Za-z0-9])", "He's"),
+    (r"\bhe is\b(?=\s+[A-Za-z0-9])", "he's"),
+    (r"\bShe is\b(?=\s+[A-Za-z0-9])", "She's"),
+    (r"\bshe is\b(?=\s+[A-Za-z0-9])", "she's"),
+    (r"\bThey are\b(?=\s+[A-Za-z0-9])", "They're"),
+    (r"\bthey are\b(?=\s+[A-Za-z0-9])", "they're"),
+    (r"\bYou are\b(?=\s+[A-Za-z0-9])", "You're"),
+    (r"\byou are\b(?=\s+[A-Za-z0-9])", "you're"),
     (r"\bCould not\b", "Couldn't"),
     (r"\bcould not\b", "couldn't"),
     (r"\bWould not\b", "Wouldn't"),
@@ -317,6 +319,118 @@ def _trim_matchup_for_script(block: str, max_chars: int = 7500) -> str:
     return cleaned[:max_chars]
 
 
+def build_previous_episodes_memory(
+    season: int,
+    week: int,
+    output_dir: Optional[Path] = None,
+    lookback: int = 2,
+) -> str:
+    """
+    Loads the previous 1–2 weeks' generated podcast scripts (`output/gemini_script_week_{W}_{Y}_*.txt`
+    or `retro_week_{W}_{Y}_deep_script.txt`) and builds a compact continuity + anti-repetition memory:
+      1. **Last Week's Bold Picks & Upset Calls:** So Chris & Dave can naturally call back to their
+         own predictions from last week ("Didn't you pick Ray to upset AMO last week?!").
+      2. **Recently Covered Historical Facts, Droughts & Obscure Tidbits:** So the hosts NEVER
+         re-explain the exact same historical fact from scratch week after week like listeners are
+         hearing it for the first time—instead either moving to fresh angles or using brief,
+         natural episodic callbacks ("As we flagged last week...").
+    """
+    if week <= 1:
+        return ""
+    eff_out = output_dir or (Path(__file__).resolve().parent / "output")
+    if not eff_out.exists():
+        return ""
+
+    found_scripts: List[Tuple[int, Path]] = []
+    for prev_w in range(week - 1, max(0, week - 1 - lookback), -1):
+        candidates = [
+            eff_out / f"gemini_script_week_{prev_w}_{season}_deep.txt",
+            eff_out / f"gemini_script_week_{prev_w}_{season}_full.txt",
+            eff_out / f"gemini_script_week_{prev_w}_{season}_standard.txt",
+            eff_out / f"retro_week_{prev_w}_{season}_deep_script.txt",
+        ]
+        for cand in candidates:
+            if cand.exists() and cand.stat().st_size > 200:
+                found_scripts.append((prev_w, cand))
+                break
+
+    if not found_scripts:
+        return ""
+
+    fact_cue_re = re.compile(
+        r"\b(drought|never finished|only once|career[- ]?(?:high|best|worst|wins)|"
+        r"without a (?:ring|single championship|division)|super bowl|since 20\d\d|"
+        r"george w\.? bush|obscure|wooden spoon|bridesmaid|fourteen seasons|fifteen seasons|"
+        r"sixteen seasons|seventeen seasons|eighteen (?:years|seasons)|first[- ]?ever|"
+        r"highest[- ]?scoring season|all[- ]?time (?:record|leader|series))\b",
+        flags=re.IGNORECASE,
+    )
+
+    picks_lines: List[str] = []
+    covered_facts: List[str] = []
+    seen_fact_sigs: set = set()
+
+    for idx, (prev_w, script_path) in enumerate(found_scripts):
+        try:
+            raw_txt = script_path.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        dialogue_lines = [
+            ln.strip() for ln in raw_txt.splitlines()
+            if ln.strip().startswith(("Chris:", "Dave:"))
+        ]
+        if not dialogue_lines:
+            continue
+
+        # 1. Extract last week's bold picks / upset calls from the most recent episode's outro
+        if idx == 0:
+            tail = dialogue_lines[-26:]
+            pick_start = 0
+            for j, ln in enumerate(tail):
+                if re.search(r"\b(bold pick|upset of the week|who do you have|give me your upset)\b", ln, re.I):
+                    pick_start = max(0, j - 1)
+                    break
+            for ln in tail[pick_start : pick_start + 14]:
+                if re.search(r"\b(good luck on the waiver|see you next tuesday)\b", ln, re.I):
+                    break
+                picks_lines.append(f"  - [Wk {prev_w} Pod] {ln[:220]}")
+
+        # 2. Extract specific recurring historical facts / obscure tidbits already aired
+        for ln in dialogue_lines:
+            if not fact_cue_re.search(ln):
+                continue
+            body = re.sub(r"^(Chris|Dave):\s*", "", ln).strip()
+            # Keep crisp, specific historical lines (skip generic hype lines)
+            if len(body) < 35:
+                continue
+            sig = re.sub(r"[^a-z0-9]+", " ", body.lower()).strip()[:48]
+            if sig in seen_fact_sigs:
+                continue
+            seen_fact_sigs.add(sig)
+            covered_facts.append(f"  - [Aired Wk {prev_w}] {body[:190]}")
+            if len(covered_facts) >= 16:
+                break
+
+    if not picks_lines and not covered_facts:
+        return ""
+
+    out_parts = [
+        f"9. EPISODIC CONTINUITY & ANTI-REPETITION MEMORY (FROM RECENT EPISODES BEFORE WEEK {week}):",
+        "   - Treat listeners as loyal weekly subscribers who ALREADY HEARD last week's episode!",
+        "   - **ANTI-REPETITION RULE:** Do NOT re-explain the exact same historical stats, droughts, or obscure tidbits listed below as if listeners are hearing them for the first time! Either **skip repeating them** if nothing changed, OR reference them with crisp **episodic shorthand** (\"Like we flagged last week, Ray's still flirting with his first-ever last-place finish...\") and focus on **what's NEW this week**!",
+        "   - **NATURAL CALLBACKS:** Where relevant to THIS week's games, naturally call back to Chris & Dave's Week "
+        f"{found_scripts[0][0]} predictions/upset picks below (celebrate hits, roast misses!).",
+    ]
+    if picks_lines:
+        out_parts.append(f"   *Last Episode's (Week {found_scripts[0][0]}) Bold Picks & Upset Calls (great for natural callbacks!):*")
+        out_parts.extend(picks_lines[:10])
+    if covered_facts:
+        out_parts.append("   *Historical Facts & Obscure Tidbits ALREADY Aired Recently (DO NOT repeat verbatim as brand-new trivia!):*")
+        out_parts.extend(covered_facts[:16])
+
+    return "\n".join(out_parts) + "\n"
+
+
 def generate_dialogue_script(
     payload_md: str,
     season: int,
@@ -326,6 +440,7 @@ def generate_dialogue_script(
     length_mode: str = "sample",
     work_dir: Optional[Path] = None,
     fresh: bool = False,
+    prev_episodes_memory: Optional[str] = None,
 ) -> List[Tuple[str, str]]:
     """
     Uses Gemini Flash to write a punchy `Chris:` / `Dave:` dialogue script.
@@ -427,6 +542,14 @@ CRITICAL WRITING RULES FOR LIFELIKE SPORTS-RADIO BANTER:
    - If a past champion or drought team IS eliminated or `< 15%` odds, acknowledge that reality honestly (eliminated / spoiler / fighting for #1 draft-pick choice in the Loser's Bracket)—never pretend they're threatening for a ring!
    - **SPRINKLE OBSCURE 18-YEAR BFL GEMS (`💎 Obscure Tidbit` / `💎 Obscure H2H`):** Whenever a matchup or standings entry has a cool verified historical quirk (e.g., someone who has almost never finished last in a division flirting with cellar territory, a snapped 4-game H2H hex, a career-best win pace, or a historic defending-champ hangover), drop it casually like true league-historian insiders ("Wait—do you know he's only finished last in a division ONCE in eighteen years?!"). Keep it organic—don't force trivia into every game, only drop the gems that genuinely hit!
 """
+
+    eff_prev_memory = (
+        prev_episodes_memory
+        if prev_episodes_memory is not None
+        else build_previous_episodes_memory(season, week)
+    )
+    if eff_prev_memory:
+        base_rules += eff_prev_memory
 
     if length_mode == "sample":
         headline = _trim_matchup_for_script(pick_headline_matchup(sections["matchups"]))
@@ -689,12 +812,34 @@ TASK (SEGMENT {seg_standings_num} OF {total_segs} — POST-WEEK {week} STANDINGS
         st_key = f"seg{seg_standings_num:02d}_standings_outro"
         segments.append((st_key, _get_or_write_segment(st_key, f"[{seg_standings_num}/{total_segs}] Writing All 4 Division Races & Playoff Picture", p_standings, min_words=260)))
 
+        # Build a compact factual crib sheet for Segment 11 (This Week's 8 Final Scores + Live Contender Legacy)
+        # so Chris & Dave NEVER mix up who beat whom this week or swap two managers' legacy droughts!
+        results_crib_lines = []
+        for m_blk in matchups:
+            first_ln = next((ln.strip() for ln in m_blk.splitlines() if ln.strip()), "")
+            if first_ln:
+                results_crib_lines.append(f"- {first_ln.lstrip('#').strip()}")
+        results_crib = "\n".join(results_crib_lines)
+
+        leg_match = re.search(
+            r"(## 📜 LIVE CONTENDER LEGACY.*?)(?=\n## |\Z)",
+            act3_standings_only,
+            flags=re.S,
+        )
+        legacy_crib = leg_match.group(1).strip()[:4200] if leg_match else ""
+
         p_preview = f"""{base_rules}
 
 TASK (FINAL SEGMENT {total_segs} OF {total_segs} — WEEK {week + 1} MATCHUP PREVIEW, LEVERAGE SWINGS & BOLD PICKS, TARGET 700–820 WORDS, 30–38 TURNS):
 - Jump STRAIGHT into previewing Week {week + 1} (NO re-intro!).
-- Spotlight the 4–5 highest-leverage Week {week + 1} matchups: cite the exact Win vs. Loss Monte Carlo playoff leverage swings, division/rivalry stakes, and all-time H2H context!
+- Spotlight the 4–5 highest-leverage Week {week + 1} matchups: cite the exact Win vs. Loss Monte Carlo playoff leverage swings, division/rivalry stakes, and verified legacy context from the Crib Sheet below (NEVER mix up who beat whom in Week {week} or swap two owners' division-title vs. ring droughts!).
 - Have Chris and Dave debate and lock in bold picks (including an Upset of the Week pick!) before wrapping with a memorable, funny Tuesday Morning Hangover sign-off ("Good luck on the waiver wire, BFL...").
+
+--- VERIFIED WEEK {week} FINAL RESULTS CRIB SHEET (DO NOT MIX UP OPPONENTS!) ---
+{results_crib}
+
+--- VERIFIED LIVE CONTENDER LEGACY CRIB SHEET ---
+{legacy_crib}
 
 --- ACT 3B (WEEK {week + 1} SCHEDULE & PLAYOFF LEVERAGE) ---
 {act3_next_week_only}

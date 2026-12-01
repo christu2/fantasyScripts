@@ -3131,7 +3131,44 @@ def generate_payload(season: int, week_num: int):
 
     # Extract per-matchup Live Game Desk swings & map owner quotes with conversation-aware attribution
     per_matchup_live, full_live_desk_md = extract_live_desk_by_matchup(season, week_num, matchups)
-    per_matchup_chatter = attribute_discord_chatter_to_matchups(detailed_chatter, matchups, perfs, recent_trades=recent_trades) if detailed_chatter else {}
+    raw_per_matchup_chatter = attribute_discord_chatter_to_matchups(detailed_chatter, matchups, perfs, recent_trades=recent_trades) if detailed_chatter else {}
+    # Deduplicate global/multi-matchup Discord quotes so the exact same joke or manifesto
+    # is NEVER repeated across 3–4 separate matchup segments!
+    per_matchup_chatter = {}
+    if raw_per_matchup_chatter:
+        msg_candidates: dict = {}
+        ordered_pairs = [tuple(sorted([m['winner']['owner'], m['loser']['owner']])) for m in matchups]
+        for pk in ordered_pairs:
+            for d in raw_per_matchup_chatter.get(pk, []):
+                m_key = d.get("id") or (d.get("author", ""), d.get("timestamp_ct", ""), (d.get("text") or "")[:80])
+                msg_candidates.setdefault(m_key, []).append((pk, d))
+        chosen_pair_for_msg: dict = {}
+        for m_key, cands in msg_candidates.items():
+            if len(cands) == 1:
+                chosen_pair_for_msg[m_key] = cands[0][0]
+            else:
+                best_pk, best_score = cands[0][0], -1
+                for pk, d in cands:
+                    sc = 0
+                    spk = d.get("author", "")
+                    note = ((d.get("attribution_notes") or {}).get(pk, "") or "").lower()
+                    if spk in pk:
+                        sc += 2
+                    if "player" in note or "reply" in note or "direct" in note:
+                        sc += 3
+                    if sc > best_score:
+                        best_score = sc
+                        best_pk = pk
+                chosen_pair_for_msg[m_key] = best_pk
+        for pk in ordered_pairs:
+            kept = []
+            seen_local = set()
+            for d in raw_per_matchup_chatter.get(pk, []):
+                m_key = d.get("id") or (d.get("author", ""), d.get("timestamp_ct", ""), (d.get("text") or "")[:80])
+                if chosen_pair_for_msg.get(m_key) == pk and m_key not in seen_local:
+                    seen_local.add(m_key)
+                    kept.append(d)
+            per_matchup_chatter[pk] = kept
     quotes_by_owner = {}
     if verified_quotes:
         for q in verified_quotes:
