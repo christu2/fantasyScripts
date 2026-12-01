@@ -1734,7 +1734,11 @@ def build_bfl_legacy_stakes_profiles(
                     hooks.append(f"0 career Division Titles in {yrs_prior} seasons — chasing elusive FIRST EVER division crown ({cur_div_pct:.1f}% div odds)")
 
                 # 4. In-season Playoff Odds rollercoaster (strictly sliced up to `week_num`!)
-                po_traj_all = po_series_by_owner.get(own, [])
+                # When running at Tuesday 4 AM CT before build_league_hub updates hub_data.json,
+                # append the freshly-simulated Week `week_num` Playoff Machine odds so week-over-week swings are exact.
+                po_traj_all = list(po_series_by_owner.get(own, []))
+                if has_live_odds and len(po_traj_all) == week_num - 1:
+                    po_traj_all.append(cur_po_pct)
                 po_traj = po_traj_all[:week_num] if week_num <= len(po_traj_all) else po_traj_all
                 if len(po_traj) >= 6 and week_num <= 14 and has_live_odds:
                     prior_window = po_traj[max(0, len(po_traj) - 6):]
@@ -2741,7 +2745,17 @@ def generate_payload(season: int, week_num: int):
         raw_data, week_num, season, cookies, teams, entering_trajectories,
         entering_week=week_num, player_context=player_context,
     )
-    playoff_odds = simulate_league_playoff_odds_from_espn(raw_data, week_num, n_sims=5000) if week_num <= 14 else {}
+    playoff_odds = (
+        simulate_league_playoff_odds_from_espn(
+            raw_data,
+            week_num,
+            n_sims=10000,
+            use_optimal_weekly_lineups=True,
+            season=season,
+        )
+        if week_num <= 14
+        else {}
+    )
     h2h_through_week, _ = compile_all_time_h2h(ESPN_LEAGUE_ID, ESPN_S2, ESPN_SWID, current_season=season, up_to_week=week_num + 1)
 
     payload = f"# BFL (Beasts Football League) - Season {season}, Week {week_num} Scoreboard\n\n"
