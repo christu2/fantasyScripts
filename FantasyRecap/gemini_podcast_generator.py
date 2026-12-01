@@ -267,8 +267,30 @@ def extract_scoreboard_sections(payload_md: str) -> dict:
     return {
         "act1": act1,
         "matchups": matchups,
-        "act3": act3[:18000],
+        "act3": act3[:26000],
     }
+
+
+def _resolve_podcast_script_models() -> Optional[List[str]]:
+    """
+    Returns preferred scriptwriter models for `gemini_podcast_generator.py`:
+      - Explicit `GEMINI_PODCAST_SCRIPT_MODELS` env var takes priority.
+      - When `GEMINI_PAID_TIER=1` is enabled (Google AI Studio Pay-as-you-go billing linked),
+        promotes flagship Pro & Flash narrative writers (`gemini-2.5-pro`, `gemini-3.8-flash`,
+        `gemini-2.5-flash`) over `flash-lite` for dramatically richer legacy & emotional storytelling!
+      - Otherwise returns `None` to use the standard free-tier fallback chain.
+    """
+    explicit = os.getenv("GEMINI_PODCAST_SCRIPT_MODELS", "").strip()
+    if explicit:
+        return [m.strip() for m in explicit.split(",") if m.strip()]
+    if os.getenv("GEMINI_PAID_TIER", "").strip().lower() in ("1", "true", "yes"):
+        return [
+            "gemini-2.5-pro",
+            "gemini-3.8-flash",
+            "gemini-2.5-flash",
+            "gemini-3.5-flash-lite",
+        ]
+    return None
 
 
 def pick_headline_matchup(matchups: List[str]) -> str:
@@ -316,6 +338,9 @@ def generate_dialogue_script(
     sections = extract_scoreboard_sections(payload_md)
     segments: List[Tuple[str, str]] = []
 
+    script_models = _resolve_podcast_script_models()
+    script_timeout = 90 if (script_models and any("pro" in m for m in script_models)) else 45
+
     def _get_or_write_segment(seg_name: str, label: str, prompt: str, min_words: int = 120) -> str:
         cache_file = (work_dir / f"{seg_name}.txt") if (work_dir and length_mode != "sample") else None
         if cache_file and not fresh and cache_file.exists():
@@ -328,7 +353,15 @@ def generate_dialogue_script(
         for attempt in range(1, 4):
             suffix = "" if attempt == 1 else f" (retry {attempt}/3 — previous draft truncated)"
             print(f"✍️  {label}{suffix}...")
-            raw = _call_gemini(prompt, api_key, response_mime="text/plain", temperature=0.8, timeout=45, max_rounds=3)
+            raw = _call_gemini(
+                prompt,
+                api_key,
+                response_mime="text/plain",
+                temperature=0.8,
+                timeout=script_timeout,
+                max_rounds=3,
+                models_override=script_models,
+            )
             cleaned = _sanitize_script(raw)
             wc = len(cleaned.split())
             if wc > len(best_cleaned.split()):
@@ -382,6 +415,15 @@ CRITICAL WRITING RULES FOR LIFELIKE SPORTS-RADIO BANTER:
    - The regular season is OVER! Never talk about regular-season standings or playoff odds percentages as if teams are still trying to qualify.
    - **WINNERS BRACKET (Championship Chase):** 7 teams made the playoffs (Seed #1 earned a Week 15 First-Round Bye). In Week 16 Semifinals, **NFL Dynamic Re-Seeding** means Seed #1 plays the lowest surviving Quarterfinal winner. Week 17 is the **BFL Super Bowl Championship** for The Jabroni Trophy (plus Top-3 cash payouts, so the Week 17 3rd-Place game pays real money!).
    - **LOSER'S BRACKET (9 Non-Playoff Teams — Next Year's Draft Seeding):** NEVER call the Loser's Bracket meaningless or confuse a Loser's Bracket game for a Championship playoff matchup! Explicitly remind listeners that in the BFL, **the winner of the Loser's Bracket gets first choice of what draft pick they want next season (usually taking #1 overall), runner-up gets second choice, and it follows that exact pattern down the bracket!**
+"""
+    if week >= 11:
+        base_rules += """8. STORYLINES, LEGACY & EMOTION COME FIRST (MORE IMPORTANT THAN BARE BOX SCORES!):
+   - At this point in the season, **human storylines, 18-year league legacy, droughts, and emotion are the heartbeat of the show**—player box scores are supporting evidence for the drama, NEVER a dry stat recitation!
+   - Always bring out the REAL emotional weight from each manager's `📜 Legacy, Droughts & Emotional Stakes` profile and recent 3-season history:
+     * Who is chasing their **first-ever BFL championship** (and name the exact rival who broke their heart in a past Super Bowl—e.g. Samran losing the 2018 & 2023 titles to Lukose, Tommy losing 2013 & 2015, Dan losing 2022 & 2025 to Abe!).
+     * Who is inches away from their **first-ever playoff berth** (Nael), or snapping a brutal **5-year (Shooter) or 9-year (Blake) playoff drought**, or hunting their **first playoff win in years**!
+     * Who is chasing an **elusive first-ever Division Title** after 16 seasons (DTM!), who is trying to **avenge last year's late-season collapse**, who is **fighting off a late-season collapse** after weeks at 75%+ odds, or who is **chasing/defending Shawn Lukose's all-time 4-ring BFL record**!
+   - Make listeners *feel* how huge a win is for an owner's legacy and how gutting a loss is—treat big late-season & playoff games like primetime theater!
 """
 
     if length_mode == "sample":
@@ -570,9 +612,9 @@ TASK (SEGMENT {seg_num} OF {total_segs} — DEDICATED MATCHUP DEEP-DIVE #{idx} O
 - Vary your entry point: open directly with the wildest hook (a Live Game Desk shockwave, a hilarious Discord reverse-jinx, a costly start/sit blunder, an injury break, or an 18-year rivalry twist)—NEVER say "Matchup number {idx}".
 - Set up the stakes using the records both managers had **entering Week {week}** before revealing their updated post-game records!
 - Hit ALL THREE analytical layers organically (not as a checklist, just great banter with occasional 2–3 sentence soapbox rants!):
-  1. **Game Script & Live Drama:** Exact Live Game Desk swings, play catalysts, and the funniest real timestamped Discord quotes & third-party chirps.
-  2. **Roster & Player Deep-Dive:** Break down BOTH teams' top performers—cite Draft Pick vs. Reality steals/busts, 3-game NFL usage trends, start/sit decisions (natural ribbing!) OR in-game injury bad luck, AND Looking Ahead roster depth / injury fallout!
-  3. **Rivalry & Stretch-Run Verdict:** All-time H2H rivalry context, updated Monte Carlo playoff/division/bye odds, and whether you're buying or selling both rosters down the stretch!
+  1. **Legacy, History & Emotional Stakes FIRST:** Open with WHY this win or loss matters for each owner's BFL legacy—cite their `📜 Legacy, Droughts & Emotional Stakes` (chasing a first title, snapping a 5-yr or 9-yr playoff drought, avenging a past Super Bowl loss to a specific rival, chasing a first-ever division title, fighting off a collapse, or defending/chasing the 4-ring record) alongside exact Live Game Desk swings and the funniest real timestamped Discord quotes!
+  2. **Key Performances Through the Lens of the Story:** Highlight the 2–3 decisive player heroics, busts, start/sit decisions (natural ribbing!), or injury breaks that swung the game—don't robotically list every player on both rosters; tie the stats back to the emotional narrative!
+  3. **Rivalry & Stretch-Run Verdict:** All-time H2H / postseason revenge context, updated Monte Carlo playoff/division/bye odds, and what this means for both franchises' history moving forward!
 - End cleanly on the final takeaway for THIS game (do NOT add a generic "let's keep this train rolling" or "let's flip the page" sign-off!).
 
 --- MATCHUP SOURCE ---
@@ -612,7 +654,7 @@ TASK (CONTINUATION — ADD ~320–400 WORDS / 14–18 TURNS TO THIS SAME MATCHUP
         # Split Act 3 into TWO rich closing segments so Standings & Next Week each breathe (~3.5-4 min each!)
         act3_text = sections["act3"]
         next_wk_split = re.split(r"(?=## 🔮 NEXT WEEK)", act3_text, maxsplit=1)
-        act3_standings_only = next_wk_split[0][:14000]
+        act3_standings_only = next_wk_split[0][:20000]
         act3_next_week_only = next_wk_split[1][:8000] if len(next_wk_split) > 1 else act3_text[-8000:]
 
         seg_standings_num = total_segs - 1
@@ -634,6 +676,7 @@ TASK (SEGMENT {seg_standings_num} OF {total_segs} — FINAL REGULAR SEASON STAND
 TASK (SEGMENT {seg_standings_num} OF {total_segs} — POST-WEEK {week} STANDINGS, CLINCHING STATUS, ALL 4 DIVISION RACES & PLAYOFF PICTURE, TARGET 720–850 WORDS, 32–40 TURNS):
 - Now that all 8 games are in the books, zoom out across the entire league!{_continuity_hint(prev_label)}
 - Call out anyone who has **clinched the #1 Bye, a Division Crown, or a Playoff berth**, plus anyone mathematically **eliminated into the Loser's Bracket** (reminding listeners that winning the Loser's Bracket earns 1st choice of next year's draft pick, usually #1 overall!).
+- Spotlight the biggest **18-Year Legacy & History-Making Storylines** from the `📜 LEGACY, DROUGHTS & HISTORY-MAKING STORYLINES` section below—first-ever playoff chases, 5-year and 9-year droughts snapping, elusive first-ever titles & division crowns, Super Bowl revenge scars, and late-season collapses!
 - Unpack ALL FOUR Division Races (North, South, East, West) thoroughly—who leads, who holds tiebreakers, and which divisions could send multiple Wild Cards.
 - Break down the #1 Seed First-Round Bye race, the 7-team Wild Card cutline (#5–#7 vs. First Team Out #8–#11), surging/freefalling streaks, and the league's biggest Lucky vs. Unlucky scoring profiles (PF vs. PA).
 - End cleanly setting up the Week {week + 1} preview ("Now let's look ahead to Week {week + 1} and the biggest games on the slate.").
@@ -842,16 +885,24 @@ def synthesize_multispeaker_pcm(
     elif env_tts:
         models = [m.strip() for m in env_tts.split(",") if m.strip()]
     else:
-        # Verified live free-tier multi-speaker TTS models (separate RPD pools!).
-        # `gemini-3.8-flash-tts` is primary per Nick's voice/tone preference (with temp=0.45
-        # and gentle 9.8 kHz anti-aliasing lowpass in mastering), falling back cleanly to
-        # `gemini-3.1-flash-tts-preview` (brisk single-pass) / `3.8-lite` / `2.5-flash-preview-tts`.
-        models = [
-            "gemini-3.8-flash-tts",
-            "gemini-3.1-flash-tts-preview",
-            "gemini-3.8-flash-lite-tts",
-            "gemini-2.5-flash-preview-tts",
-        ]
+        # Verified live multi-speaker TTS models.
+        # On Paid Tier (`GEMINI_PAID_TIER=1`), keep `gemini-3.8-flash-tts` primary (Nick's favorite
+        # expressive voice/tone) with `gemini-2.5-flash-preview-tts` & `gemini-2.5-pro-preview-tts`
+        # as high-throughput paid fallbacks (no free-tier 10–15 RPD quota walls!).
+        if os.getenv("GEMINI_PAID_TIER", "").strip().lower() in ("1", "true", "yes"):
+            models = [
+                "gemini-3.8-flash-tts",
+                "gemini-2.5-flash-preview-tts",
+                "gemini-3.1-flash-tts-preview",
+                "gemini-2.5-pro-preview-tts",
+            ]
+        else:
+            models = [
+                "gemini-3.8-flash-tts",
+                "gemini-3.1-flash-tts-preview",
+                "gemini-3.8-flash-lite-tts",
+                "gemini-2.5-flash-preview-tts",
+            ]
 
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
     errs = []

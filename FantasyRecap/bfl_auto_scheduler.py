@@ -18,9 +18,10 @@ by reading the real-time NFL schedule from ESPN's Scoreboard API:
 4. Post-MNF Podcast Scoreboard Generator (Mon Night ~15 mins after MNF hits FINAL):
    - Automatically generates `output/notebook_payload_week_{W}_{Y}.md` and
      `output/notebook_customize_prompt_week_{W}_{Y}.txt` after MNF and post-game chats.
-5. Tuesday Morning Final Refresh (Tue >= 6:45 AM CT):
-   - Re-generates the podcast Scoreboard payload on Tuesday morning to capture
-     any late-night Monday/Tuesday morning Discord trash talk and stat corrections.
+5. Tuesday 4:00 AM CT Final Refresh, Auto-Published Podcast & Hub Sync (Tue >= 4:00 AM CT):
+   - Syncs 18-year DB, refreshes the final Scoreboard payload with overnight Discord banter &
+     stat corrections, posts Weekly Awards, auto-generates & publishes the full `--deep`
+     Chris & Dave podcast to Private RSS (GCS) + Discord, and deploys the updated BFL Web Hub.
 
 Usage:
   python3 bfl_auto_scheduler.py                 # Run one orchestrator check (ideal for cron every 5 mins)
@@ -304,9 +305,9 @@ def check_and_run_orchestrator(override_season: int = None, override_week: int =
                 save_scheduler_state(season, week, st)
 
         # ---------------------------------------------------------------------
-        # MILESTONE 5: Tuesday Morning Final Refresh, Weekly Awards & Hub Sync (Tue >= 6:45 AM CT)
+        # MILESTONE 5: Tuesday 4:00 AM CT Final Refresh, Awards, Podcast Auto-Publish & Hub Sync
         # ---------------------------------------------------------------------
-        if now_ct.weekday() == 1 and (now_ct.hour > 6 or (now_ct.hour == 6 and now_ct.minute >= 45)):
+        if now_ct.weekday() == 1 and now_ct.hour >= 4:
             if not st.get("tuesday_morning_payload_refreshed"):
                 run_py_script(
                     ["bfl_history_db.py", "--sync", "--start-year", str(season)],
@@ -396,10 +397,10 @@ def print_status(override_season: int = None, override_week: int = None):
     print(f"  2. Last Live Game Desk Poll Tick           : {st.get('last_live_tick_at') or '⏳ Waiting for kickoff'}")
     print(f"  3. Sunday Post-SNF Entering-MNF Board      : {'✅ DONE' if st.get('mnf_board_posted') else '⏳ PENDING (Fires immediately after SNF hits FINAL)'}")
     print(f"  4. Monday Post-MNF Podcast Scoreboard      : {'✅ DONE' if st.get('post_mnf_payload_generated') else '⏳ PENDING (Fires 12 mins after MNF hits FINAL)'}")
-    print(f"  5. Tuesday 6:45 AM CT Morning Refresh      : {'✅ DONE' if st.get('tuesday_morning_payload_refreshed') else '⏳ PENDING (Fires Tue >= 6:45 AM CT)'}")
-    print(f"  6. Tuesday Weekly Awards & Briefing Post   : {'✅ DONE' if st.get('tuesday_awards_posted') else '⏳ PENDING (Fires Tue >= 6:45 AM CT)'}")
-    print(f"  7. Tuesday Auto-Published Podcast (Deep)   : {'✅ DONE' if st.get('tuesday_podcast_published') else '⏳ PENDING (Fires Tue >= 6:45 AM CT)'}")
-    print(f"  8. Tuesday League Hub & Playoff Machine    : {'✅ DONE' if st.get('tuesday_hub_deployed') else '⏳ PENDING (Fires Tue >= 6:45 AM CT)'}")
+    print(f"  5. Tuesday 4:00 AM CT Morning Refresh      : {'✅ DONE' if st.get('tuesday_morning_payload_refreshed') else '⏳ PENDING (Fires Tue >= 4:00 AM CT)'}")
+    print(f"  6. Tuesday Weekly Awards & Briefing Post   : {'✅ DONE' if st.get('tuesday_awards_posted') else '⏳ PENDING (Fires Tue >= 4:00 AM CT)'}")
+    print(f"  7. Tuesday Auto-Published Podcast (Deep)   : {'✅ DONE' if st.get('tuesday_podcast_published') else '⏳ PENDING (Fires Tue >= 4:00 AM CT)'}")
+    print(f"  8. Tuesday League Hub & Playoff Machine    : {'✅ DONE' if st.get('tuesday_hub_deployed') else '⏳ PENDING (Fires Tue >= 4:00 AM CT)'}")
     print("-" * 78)
     print(f"🏈 NFL WEEK {week} GAME WINDOWS ({len(games)} Games):")
     for g in games:

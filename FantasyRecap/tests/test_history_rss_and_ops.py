@@ -1,3 +1,4 @@
+import os
 import sys
 import tempfile
 import unittest
@@ -499,6 +500,52 @@ class TestProcessLockAndRSSBuilder(unittest.TestCase):
         st = load_scheduler_state(2099, 15)
         self.assertIn("tuesday_podcast_published", st)
         self.assertFalse(st["tuesday_podcast_published"])
+
+    def test_legacy_stakes_profiles_and_paid_tier_model_promotion(self):
+        from unittest.mock import patch
+        from FantasyRecap.generate_notebook_payload import (
+            build_bfl_legacy_stakes_profiles,
+            format_matchup_legacy_block,
+        )
+        from FantasyRecap.gemini_podcast_generator import _resolve_podcast_script_models
+
+        # 1. Paid-tier env var promotes flagship Pro/Flash scriptwriters; Free tier returns None
+        with patch.dict(os.environ, {"GEMINI_PAID_TIER": "1", "GEMINI_PODCAST_SCRIPT_MODELS": ""}, clear=False):
+            m_paid = _resolve_podcast_script_models()
+            self.assertIsNotNone(m_paid)
+            self.assertEqual(m_paid[0], "gemini-2.5-pro")
+        with patch.dict(os.environ, {"GEMINI_PAID_TIER": "", "GEMINI_PODCAST_SCRIPT_MODELS": ""}, clear=False):
+            self.assertIsNone(_resolve_podcast_script_models())
+
+        # 2. Verify real 18-year BFL DB legacy hooks (if present locally)
+        db_file = Path(__file__).resolve().parent.parent / "live_state" / "bfl_history.db"
+        if db_file.exists() and db_file.stat().st_size > 0:
+            seed_map = {
+                "Samran Mirza": {"seed": 1},
+                "Nael Ahmed": {"seed": 2},
+                "Alex Kite": {"seed": 4},
+                "Daniel Kruszewski": {"seed": 6},
+                "Tommy Ehrlich": {"seed": 7},
+                "Blake Whitehouse": {"seed": 9},
+            }
+            po_odds = {
+                "Samran Mirza": {"playoff_pct": 100.0, "div_title_pct": 99.0},
+                "Nael Ahmed": {"playoff_pct": 96.0, "div_title_pct": 80.0},
+                "Alex Kite": {"playoff_pct": 91.0, "div_title_pct": 60.0},
+                "Daniel Kruszewski": {"playoff_pct": 55.0, "div_title_pct": 45.0},
+                "Tommy Ehrlich": {"playoff_pct": 66.0, "div_title_pct": 40.0},
+                "Blake Whitehouse": {"playoff_pct": 48.0, "div_title_pct": 15.0},
+            }
+            leg, po_h2h, md = build_bfl_legacy_stakes_profiles(2026, 12, po_odds, seed_map, db_path=db_file)
+            self.assertIn("FIRST EVER BFL playoff", " ".join(leg["Nael Ahmed"]["hooks"]))
+            self.assertIn("5 years", " ".join(leg["Alex Kite"]["hooks"]))
+            self.assertIn("9 years", " ".join(leg["Blake Whitehouse"]["hooks"]))
+            self.assertIn("FIRST EVER division crown", " ".join(leg["Daniel Kruszewski"]["hooks"]))
+            self.assertIn("Shawn Lukose", " ".join(leg["Samran Mirza"]["hooks"]))
+            blk = format_matchup_legacy_block("Daniel Kruszewski", "Tommy Ehrlich", leg, po_h2h)
+            self.assertIn("Daniel Kruszewski Legacy", blk)
+            self.assertIn("Tommy Ehrlich Legacy", blk)
+            self.assertIn("LEGACY, DROUGHTS & HISTORY-MAKING STORYLINES", md)
 
 
 if __name__ == "__main__":

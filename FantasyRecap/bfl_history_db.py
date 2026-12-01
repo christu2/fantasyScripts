@@ -1236,11 +1236,14 @@ def _call_gemini(
     temperature: float = 0.1,
     timeout: int = 35,
     max_rounds: int = 2,
+    models_override: list = None,
 ) -> str:
     import time as _time
 
     env_models = os.getenv("GEMINI_MODELS", "").strip()
-    if env_models:
+    if models_override:
+        models = [m.strip() for m in models_override if m and m.strip()]
+    elif env_models:
         models = [m.strip() for m in env_models.split(",") if m.strip()]
     else:
         # Verified live free-tier Flash-Lite + Flash fallback chain (replaces deprecated 2.5-flash)
@@ -1259,7 +1262,8 @@ def _call_gemini(
         for model in models:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
-            gen_cfg = {"temperature": float(temperature), "maxOutputTokens": 4096}
+            max_out = 8192 if "pro" in model else 4096
+            gen_cfg = {"temperature": float(temperature), "maxOutputTokens": max_out}
             if response_mime == "application/json":
                 gen_cfg["responseMimeType"] = "application/json"
             # Only legacy 2.5-flash supports numeric thinkingBudget; 3.x models reject it with HTTP 400
