@@ -417,13 +417,14 @@ CRITICAL WRITING RULES FOR LIFELIKE SPORTS-RADIO BANTER:
    - **LOSER'S BRACKET (9 Non-Playoff Teams — Next Year's Draft Seeding):** NEVER call the Loser's Bracket meaningless or confuse a Loser's Bracket game for a Championship playoff matchup! Explicitly remind listeners that in the BFL, **the winner of the Loser's Bracket gets first choice of what draft pick they want next season (usually taking #1 overall), runner-up gets second choice, and it follows that exact pattern down the bracket!**
 """
     if week >= 11:
-        base_rules += """8. STORYLINES, LEGACY & EMOTION COME FIRST (MORE IMPORTANT THAN BARE BOX SCORES!):
-   - At this point in the season, **human storylines, 18-year league legacy, droughts, and emotion are the heartbeat of the show**—player box scores are supporting evidence for the drama, NEVER a dry stat recitation!
-   - Always bring out the REAL emotional weight from each manager's `📜 Legacy, Droughts & Emotional Stakes` profile and recent 3-season history:
-     * Who is chasing their **first-ever BFL championship** (and name the exact rival who broke their heart in a past Super Bowl—e.g. Samran losing the 2018 & 2023 titles to Lukose, Tommy losing 2013 & 2015, Dan losing 2022 & 2025 to Abe!).
-     * Who is inches away from their **first-ever playoff berth** (Nael), or snapping a brutal **5-year (Shooter) or 9-year (Blake) playoff drought**, or hunting their **first playoff win in years**!
-     * Who is chasing an **elusive first-ever Division Title** after 16 seasons (DTM!), who is trying to **avenge last year's late-season collapse**, who is **fighting off a late-season collapse** after weeks at 75%+ odds, or who is **chasing/defending Shawn Lukose's all-time 4-ring BFL record**!
-   - Make listeners *feel* how huge a win is for an owner's legacy and how gutting a loss is—treat big late-season & playoff games like primetime theater!
+        base_rules += f"""8. STORYLINES, LEGACY & EMOTION ANCHORED TO *THIS WEEK'S* REALITY (NOT GENERIC HISTORY TRIVIA!):
+   - At this point in the season, **what THIS week's wins, losses, and odds swings mean for a manager's legacy** matters more than reciting raw box-score stat lines.
+   - **STRICT CURRENT-WEEK RELEVANCE RULE:** NEVER rehash static owner history just to fill time, and **NEVER hype a title chase, 4-ring record chase, or playoff-drought snap for a team that is already eliminated or buried on life support (`< 15%` playoff odds) in Week {week}!**
+   - ONLY spotlight legacy chases for managers who are **ACTUALLY in the mix THIS week** according to the verified Week {week} standings, playoff odds, and `📜 LIVE CONTENDER LEGACY` tags:
+     * A live contender chasing their **first-ever BFL title** (naming the exact rival who broke their heart in a past Super Bowl when relevant to THIS week's game!).
+     * A live contender actually on the doorstep of their **first-ever playoff berth**, snapping a **multi-year playoff or playoff-win drought**, or chasing an **elusive first-ever Division Title**.
+     * A team whose odds **actually just shifted sharply THIS week** (a real late-season collapse, a miracle surge, a clinch, or an elimination that ends a defending champ's repeat bid).
+   - If a past champion or drought team IS eliminated or `< 15%` odds, acknowledge that reality honestly (eliminated / spoiler / fighting for #1 draft-pick choice in the Loser's Bracket)—never pretend they're threatening for a ring!
 """
 
     if length_mode == "sample":

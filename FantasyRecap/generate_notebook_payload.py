@@ -1627,70 +1627,126 @@ def build_bfl_legacy_stakes_profiles(
             ).fetchone()[0]
 
             std_own = "rej hoxha" if own.lower() == "rej hoxha" else standardize_name(own)
-            po_now = playoff_odds.get(std_own, {})
-            cur_po_pct = float(po_now.get("playoff_pct", 0.0)) if po_now else 0.0
-            cur_div_pct = float(po_now.get("div_title_pct", 0.0)) if po_now else 0.0
+            po_now = playoff_odds.get(std_own, {}) or playoff_odds.get(own, {})
+            has_live_odds = bool(po_now) and ("playoff_pct" in po_now)
+            cur_po_pct = float(po_now.get("playoff_pct", 0.0)) if has_live_odds else 0.0
+            cur_div_pct = float(po_now.get("div_title_pct", 0.0)) if has_live_odds else 0.0
+            cur_record = str(po_now.get("record", "") or "")
             cur_seed = (seed_map.get(own) or {}).get("seed", 99)
+
+            # Determine REAL live contention status for THIS week so we NEVER hype
+            # eliminated or buried teams as active title/record/playoff-drought threats!
+            if week_num >= 15:
+                is_contender = cur_seed <= 7
+                is_longshot = False
+                is_eliminated = cur_seed >= 8
+            elif has_live_odds:
+                is_contender = cur_po_pct >= 15.0
+                is_longshot = 1.0 <= cur_po_pct < 15.0
+                is_eliminated = cur_po_pct < 1.0
+            else:
+                is_contender = cur_seed <= 8
+                is_longshot = False
+                is_eliminated = False
 
             hooks = []
 
-            # 1. Title legacy, Super Bowl scars & history-making milestones
-            if yrs_prior == 0:
-                hooks.append(f"Rookie BFL manager in {season} looking to make an immediate splash")
-            elif len(ring_yrs) == 0:
-                sb_losses = sb_losses_by_owner.get(own, [])
-                if sb_losses:
-                    scar_txt = ", ".join(f"{yr} (lost to {ch})" for yr, ch, _sc, _mg in sb_losses)
-                    hooks.append(f"0 Rings in {yrs_prior} seasons — chasing elusive FIRST BFL title after Super Bowl heartbreak in {scar_txt}")
+            if is_eliminated:
+                # Grounded elimination/Loser's Bracket reality — NEVER hype as an active title threat!
+                if len(ring_yrs) == max_rings - 1:
+                    def_lbl = "defending " if (ring_yrs and max(ring_yrs) == season - 1) else ""
+                    hooks.append(
+                        f"ELIMINATED from {season} title contention ({cur_po_pct:.1f}% PO odds) — {def_lbl}{len(ring_yrs)}x champ's chase to tie the 4-ring record is on ice until {season + 1}; now in spoiler / Loser's Bracket #1 draft-pick chase"
+                    )
+                elif len(ring_yrs) >= max_rings:
+                    hooks.append(
+                        f"ELIMINATED from {season} title contention ({cur_po_pct:.1f}% PO odds) — {len(ring_yrs)}x champ's throne is up for grabs; now playing spoiler & eyeing Loser's Bracket #1 draft-pick choice"
+                    )
+                elif yrs_prior >= 2 and len(po_yrs) > 0 and (season - max(po_yrs)) >= 3:
+                    hooks.append(
+                        f"ELIMINATED ({cur_po_pct:.1f}% PO odds) — playoff drought since {max(po_yrs)} stretches another year; shifting focus to Loser's Bracket #1 draft-pick choice"
+                    )
                 else:
-                    hooks.append(f"0 Rings in {yrs_prior} seasons — still chasing their FIRST EVER BFL title")
+                    hooks.append(
+                        f"ELIMINATED ({cur_po_pct:.1f}% PO odds) — spoiler mode & battling for #1 draft-pick choice in the Loser's Bracket"
+                    )
+            elif is_longshot:
+                # Honest life-support framing (1%–14.9% odds)
+                if len(ring_yrs) == max_rings - 1:
+                    hooks.append(
+                        f"On life support ({cur_po_pct:.1f}% PO odds) — {len(ring_yrs)}x champ's bid to tie the {max_rings}-ring record is hanging by a thread"
+                    )
+                elif yrs_prior >= 2 and len(po_yrs) > 0 and (season - max(po_yrs)) >= 3:
+                    hooks.append(
+                        f"On life support ({cur_po_pct:.1f}% PO odds) — needs a miracle to keep hopes of snapping a {season - max(po_yrs)}-yr playoff drought (since {max(po_yrs)}) alive"
+                    )
+                else:
+                    hooks.append(
+                        f"Longshot on life support ({cur_po_pct:.1f}% PO odds) — needs to win out and get major help to avoid the Loser's Bracket"
+                    )
             else:
-                last_ring = max(ring_yrs)
-                drought_t = season - last_ring
-                if len(ring_yrs) >= max_rings:
-                    hooks.append(f"{len(ring_yrs)}x BFL Champion ({', '.join(map(str, ring_yrs))}) — all-time BFL rings leader defending GOAT status")
-                elif len(ring_yrs) == max_rings - 1:
-                    def_note = " (defending Champion)" if last_ring == season - 1 else (f" ({drought_t}-yr title drought since {last_ring})" if drought_t >= 5 else "")
-                    hooks.append(f"{len(ring_yrs)}x Champion ({', '.join(map(str, ring_yrs))}){def_note} — ONE ring away from tying the all-time BFL record of {max_rings} titles")
-                else:
+                # LIVE CONTENDER — attach rich, active legacy/drought/milestone stakes!
+                # 1. Title legacy, Super Bowl scars & history-making milestones
+                if yrs_prior == 0:
+                    hooks.append(f"Rookie BFL manager in {season} making a real playoff push right out of the gate")
+                elif len(ring_yrs) == 0:
                     sb_losses = sb_losses_by_owner.get(own, [])
-                    scar_add = ""
                     if sb_losses:
-                        recent_scars = [f"{yr} vs {ch}" for yr, ch, _s, _m in sb_losses if yr > last_ring]
-                        if recent_scars:
-                            scar_add = f" (and suffered Super Bowl runner-up heartbreak in {', '.join(recent_scars)})"
-                    d_note = f" ({drought_t}-yr title drought since {last_ring})" if drought_t >= 5 else ""
-                    hooks.append(f"{len(ring_yrs)}x Champion ({', '.join(map(str, ring_yrs))}){d_note}{scar_add}")
-
-            # 2. Playoff appearance drought / First-ever playoffs watch
-            if yrs_prior >= 2:
-                if len(po_yrs) == 0:
-                    hooks.append(f"0 career playoff berths in {yrs_prior} seasons — chasing their FIRST EVER BFL playoff appearance")
+                        scar_txt = ", ".join(f"{yr} (lost to {ch})" for yr, ch, _sc, _mg in sb_losses)
+                        hooks.append(f"0 Rings in {yrs_prior} seasons — live contender chasing elusive FIRST BFL title after Super Bowl heartbreak in {scar_txt}")
+                    else:
+                        hooks.append(f"0 Rings in {yrs_prior} seasons — live contender chasing their FIRST EVER BFL title")
                 else:
-                    last_po = max(po_yrs)
-                    po_gap = season - last_po
-                    if po_gap >= 3:
-                        hooks.append(f"Chasing first playoff berth in {po_gap} years (last qualified in {last_po})")
-                    if po_w == 0:
-                        hooks.append(f"0-{po_l} all-time in the playoffs — still hunting first-ever BFL playoff win")
-                    elif last_po_win_yr and (season - int(last_po_win_yr)) >= 5:
-                        hooks.append(f"Hasn't won a playoff game since {last_po_win_yr} ({season - int(last_po_win_yr)}-yr playoff win drought; {po_w}-{po_l} all-time in playoffs)")
+                    last_ring = max(ring_yrs)
+                    drought_t = season - last_ring
+                    if len(ring_yrs) >= max_rings:
+                        hooks.append(f"{len(ring_yrs)}x BFL Champion ({', '.join(map(str, ring_yrs))}) — all-time BFL rings leader defending GOAT status")
+                    elif len(ring_yrs) == max_rings - 1:
+                        def_note = " (defending Champion)" if last_ring == season - 1 else (f" ({drought_t}-yr title drought since {last_ring})" if drought_t >= 5 else "")
+                        hooks.append(f"{len(ring_yrs)}x Champion ({', '.join(map(str, ring_yrs))}){def_note} — ONE ring away from tying the all-time BFL record of {max_rings} titles")
+                    else:
+                        sb_losses = sb_losses_by_owner.get(own, [])
+                        scar_add = ""
+                        if sb_losses:
+                            recent_scars = [f"{yr} vs {ch}" for yr, ch, _s, _m in sb_losses if yr > last_ring]
+                            if recent_scars:
+                                scar_add = f" (and suffered Super Bowl runner-up heartbreak in {', '.join(recent_scars)})"
+                        d_note = f" ({drought_t}-yr title drought since {last_ring})" if drought_t >= 5 else ""
+                        hooks.append(f"{len(ring_yrs)}x Champion ({', '.join(map(str, ring_yrs))}){d_note}{scar_add}")
 
-            # 3. Elusive first-ever Division Title watch
-            if yrs_prior >= 4 and len(div_yrs) == 0 and (cur_div_pct >= 10.0 or cur_seed <= 8 or week_num >= 15):
-                hooks.append(f"0 career Division Titles in {yrs_prior} seasons — chasing elusive FIRST EVER division crown")
+                # 2. Playoff appearance drought / First-ever playoffs watch (live contenders only!)
+                if yrs_prior >= 2:
+                    if len(po_yrs) == 0:
+                        hooks.append(f"0 career playoff berths in {yrs_prior} seasons — chasing their FIRST EVER BFL playoff appearance")
+                    else:
+                        last_po = max(po_yrs)
+                        po_gap = season - last_po
+                        if po_gap >= 3:
+                            hooks.append(f"Chasing first playoff berth in {po_gap} years (last qualified in {last_po})")
+                        if po_w == 0:
+                            hooks.append(f"0-{po_l} all-time in the playoffs — still hunting first-ever BFL playoff win")
+                        elif last_po_win_yr and (season - int(last_po_win_yr)) >= 5:
+                            hooks.append(f"Hasn't won a playoff game since {last_po_win_yr} ({season - int(last_po_win_yr)}-yr playoff win drought; {po_w}-{po_l} all-time in playoffs)")
 
-            # 4. In-season Playoff Odds rollercoaster (late collapse vs miracle surge)
-            po_traj = po_series_by_owner.get(own, [])
-            if len(po_traj) >= 6 and week_num <= 14:
-                recent_window = po_traj[max(0, len(po_traj) - 6):]
-                hi_wks = sum(1 for v in recent_window if v >= 75.0)
-                peak_po = max(po_traj[3:]) if len(po_traj) > 3 else max(po_traj)
-                trough_po = min(po_traj[3:]) if len(po_traj) > 3 else min(po_traj)
-                if hi_wks >= 4 and cur_po_pct > 0 and (peak_po - cur_po_pct) >= 18.0:
-                    hooks.append(f"Fighting off a late-season collapse (held 75%+ playoff odds for {hi_wks} of the last 6 weeks before sliding to {cur_po_pct:.1f}%)")
-                elif trough_po <= 25.0 and cur_po_pct >= 55.0 and (cur_po_pct - trough_po) >= 35.0:
-                    hooks.append(f"Riding a miracle late-season surge (climbed from {trough_po:.1f}% mid-season odds up to {cur_po_pct:.1f}%)")
+                # 3. Elusive first-ever Division Title watch (ONLY when actually in the division race!)
+                div_live = (cur_div_pct >= 10.0) if has_live_odds else (cur_seed <= 6)
+                if yrs_prior >= 4 and len(div_yrs) == 0 and div_live and week_num <= 14:
+                    hooks.append(f"0 career Division Titles in {yrs_prior} seasons — chasing elusive FIRST EVER division crown ({cur_div_pct:.1f}% div odds)")
+
+                # 4. In-season Playoff Odds rollercoaster (strictly sliced up to `week_num`!)
+                po_traj_all = po_series_by_owner.get(own, [])
+                po_traj = po_traj_all[:week_num] if week_num <= len(po_traj_all) else po_traj_all
+                if len(po_traj) >= 6 and week_num <= 14 and has_live_odds:
+                    prior_window = po_traj[max(0, len(po_traj) - 6):]
+                    hi_wks = sum(1 for v in prior_window if v >= 75.0)
+                    peak_po = max(po_traj[3:]) if len(po_traj) > 3 else max(po_traj)
+                    trough_po = min(po_traj[3:]) if len(po_traj) > 3 else min(po_traj)
+                    prev_wk_po = po_traj[-2] if len(po_traj) >= 2 else cur_po_pct
+                    wk_delta = cur_po_pct - prev_wk_po
+                    if hi_wks >= 4 and cur_po_pct > 0 and (peak_po - cur_po_pct) >= 18.0 and wk_delta <= -8.0:
+                        hooks.append(f"Fighting off a late-season collapse (held 75%+ playoff odds for {hi_wks} of the last 6 weeks; dropped from {prev_wk_po:.1f}% to {cur_po_pct:.1f}% this week)")
+                    elif trough_po <= 30.0 and cur_po_pct >= 55.0 and (cur_po_pct - trough_po) >= 35.0 and wk_delta >= 5.0:
+                        hooks.append(f"Riding a miracle late-season surge (climbed from {trough_po:.1f}% mid-season odds up to {cur_po_pct:.1f}%)")
 
             # 5. Recent 3-season arc (`season-3 .. season-1`)
             recent3 = hist[-3:]
@@ -1709,6 +1765,11 @@ def build_bfl_legacy_stakes_profiles(
                 "po_record": f"{po_w}-{po_l}",
                 "last_po_win_year": int(last_po_win_yr) if last_po_win_yr else None,
                 "recent_3yr_arc": arc_str,
+                "is_contender": is_contender,
+                "is_longshot": is_longshot,
+                "is_eliminated": is_eliminated,
+                "cur_po_pct": cur_po_pct,
+                "cur_record": cur_record,
                 "hooks": hooks,
             }
         conn.close()
@@ -1716,19 +1777,36 @@ def build_bfl_legacy_stakes_profiles(
         print(f"⚠️ Legacy stakes DB lookup skipped: {exc}")
         return owner_legacy, playoff_h2h, ""
 
-    # Build Act 3 League-Wide Legacy & History-Making Storylines spotlight (contenders & major droughts)
+    # Build Act 3 League-Wide Legacy & History-Making Storylines spotlight
+    # Strictly separate LIVE CONTENDERS from ELIMINATED / LONGSHOTS so hosts NEVER hype dead teams!
     act3_lines = [
-        f"## 📜 LEGACY, DROUGHTS & HISTORY-MAKING STORYLINES ({season} STRETCH RUN)",
-        "*Use these verified 18-year BFL legacy arcs to bring real emotion, history, and human stakes into the broadcast—storylines matter MORE than bare box scores down the stretch:*\n",
+        f"## 📜 LIVE CONTENDER LEGACY, DROUGHTS & HISTORY-MAKING STORYLINES ({season} WEEK {week_num})",
+        "*Anchor every legacy mention to THIS week's actual results and live odds. ONLY hype active contenders below as title/playoff threats—NEVER treat eliminated teams as live title contenders:*\n",
     ]
-    ordered_owners = sorted(owner_legacy.keys(), key=lambda o: (seed_map.get(o, {}).get("seed", 99), o))
-    for own in ordered_owners:
+    contender_owners = [
+        o for o in owner_legacy
+        if owner_legacy[o].get("is_contender") and owner_legacy[o].get("hooks")
+    ]
+    contender_owners.sort(key=lambda o: (-owner_legacy[o].get("cur_po_pct", 0.0), seed_map.get(o, {}).get("seed", 99), o))
+    for own in contender_owners:
         prof = owner_legacy[own]
-        if not prof["hooks"]:
-            continue
         seed_num = seed_map.get(own, {}).get("seed", "?")
+        rec_bit = f"{prof['cur_record']}, " if prof.get("cur_record") else ""
+        odds_bit = f" ({rec_bit}{prof['cur_po_pct']:.1f}% PO odds)" if week_num <= 14 and playoff_odds else (f" ({prof['cur_record']})" if prof.get("cur_record") else "")
         arc_note = f" | *Last 3 Seasons:* {prof['recent_3yr_arc']}" if prof["recent_3yr_arc"] else ""
-        act3_lines.append(f"- **#{seed_num} {own}:** {' • '.join(prof['hooks'])}{arc_note}")
+        act3_lines.append(f"- **#{seed_num} {own}{odds_bit}:** {' • '.join(prof['hooks'])}{arc_note}")
+
+    dead_owners = [
+        o for o in owner_legacy
+        if not owner_legacy[o].get("is_contender") and owner_legacy[o].get("hooks")
+    ]
+    if dead_owners:
+        dead_owners.sort(key=lambda o: (-owner_legacy[o].get("cur_po_pct", 0.0), seed_map.get(o, {}).get("seed", 99), o))
+        act3_lines.append("\n### 🚫 Eliminated / Longshots (Spoiler & Loser's Bracket Draft-Pick Context ONLY — DO NOT Hype as Title Threats!)")
+        for own in dead_owners:
+            prof = owner_legacy[own]
+            rec_bit = f"{prof['cur_record']}, " if prof.get("cur_record") else ""
+            act3_lines.append(f"- **{own} ({rec_bit}{prof['cur_po_pct']:.1f}% PO odds):** {' • '.join(prof['hooks'])}")
 
     return owner_legacy, playoff_h2h, "\n".join(act3_lines) + "\n\n"
 

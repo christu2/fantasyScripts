@@ -527,6 +527,8 @@ class TestProcessLockAndRSSBuilder(unittest.TestCase):
                 "Daniel Kruszewski": {"seed": 6},
                 "Tommy Ehrlich": {"seed": 7},
                 "Blake Whitehouse": {"seed": 9},
+                "Nick Christus": {"seed": 12},
+                "Abe Thomas": {"seed": 14},
             }
             po_odds = {
                 "Samran Mirza": {"playoff_pct": 100.0, "div_title_pct": 99.0},
@@ -535,6 +537,8 @@ class TestProcessLockAndRSSBuilder(unittest.TestCase):
                 "Daniel Kruszewski": {"playoff_pct": 55.0, "div_title_pct": 45.0},
                 "Tommy Ehrlich": {"playoff_pct": 66.0, "div_title_pct": 40.0},
                 "Blake Whitehouse": {"playoff_pct": 48.0, "div_title_pct": 15.0},
+                "Nick Christus": {"playoff_pct": 1.0, "div_title_pct": 0.0},
+                "Abe Thomas": {"playoff_pct": 0.0, "div_title_pct": 0.0},
             }
             leg, po_h2h, md = build_bfl_legacy_stakes_profiles(2026, 12, po_odds, seed_map, db_path=db_file)
             self.assertIn("FIRST EVER BFL playoff", " ".join(leg["Nael Ahmed"]["hooks"]))
@@ -542,10 +546,18 @@ class TestProcessLockAndRSSBuilder(unittest.TestCase):
             self.assertIn("9 years", " ".join(leg["Blake Whitehouse"]["hooks"]))
             self.assertIn("FIRST EVER division crown", " ".join(leg["Daniel Kruszewski"]["hooks"]))
             self.assertIn("Shawn Lukose", " ".join(leg["Samran Mirza"]["hooks"]))
+            # Eliminated / buried past champs MUST NOT be hyped as live title contenders
+            abe_txt = " ".join(leg["Abe Thomas"]["hooks"])
+            nick_txt = " ".join(leg["Nick Christus"]["hooks"])
+            self.assertIn("ELIMINATED", abe_txt)
+            self.assertNotIn("ONE ring away", abe_txt)
+            self.assertIn("On life support", nick_txt)
+            self.assertNotIn("ONE ring away", nick_txt)
             blk = format_matchup_legacy_block("Daniel Kruszewski", "Tommy Ehrlich", leg, po_h2h)
             self.assertIn("Daniel Kruszewski Legacy", blk)
             self.assertIn("Tommy Ehrlich Legacy", blk)
-            self.assertIn("LEGACY, DROUGHTS & HISTORY-MAKING STORYLINES", md)
+            self.assertIn("LIVE CONTENDER LEGACY", md)
+            self.assertIn("Eliminated / Longshots", md)
 
 
 if __name__ == "__main__":
