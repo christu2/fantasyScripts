@@ -306,7 +306,10 @@ def add_episode_to_rss(
     if not src.exists():
         raise FileNotFoundError(f"Source audio not found: {src}")
 
-    eff_bucket = (gcs_bucket or os.getenv("GCS_PODCAST_BUCKET", "")).strip()
+    # Safety guardrail: only auto-read production `GCS_PODCAST_BUCKET` when writing to the
+    # canonical `RSS_DIR` (so unit tests / custom temp `rss_dir` calls can NEVER overwrite live GCS!).
+    is_default_rss_dir = Path(rss_dir).resolve() == RSS_DIR.resolve()
+    eff_bucket = (gcs_bucket or (os.getenv("GCS_PODCAST_BUCKET", "") if is_default_rss_dir else "")).strip()
     eff_base = (
         base_url
         or os.getenv("PODCAST_RSS_BASE_URL", "").strip()

@@ -187,21 +187,26 @@ class TestProcessLockAndRSSBuilder(unittest.TestCase):
             lock2.release()
 
     def test_podcast_rss_builder_generates_valid_itunes_feed(self):
+        from unittest.mock import patch
+
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             fake_audio = tmp_path / "sample.mp3"
             fake_audio.write_bytes(b"ID3" + b"\x00" * 1024)
             rss_dir = tmp_path / "rss"
 
-            info = add_episode_to_rss(
-                season=2026,
-                week=10,
-                audio_path=str(fake_audio),
-                title="Week 10 Test Episode",
-                notes="Test recap notes",
-                base_url="https://pod.bfl.test",
-                rss_dir=rss_dir,
-            )
+            with patch("FantasyRecap.podcast_rss_builder.upload_file_to_gcs") as mock_gcs_upload:
+                info = add_episode_to_rss(
+                    season=2026,
+                    week=10,
+                    audio_path=str(fake_audio),
+                    title="Week 10 Test Episode",
+                    notes="Test recap notes",
+                    base_url="https://pod.bfl.test",
+                    rss_dir=rss_dir,
+                )
+                # Guardrail: custom temp rss_dir must NEVER touch live GCS!
+                mock_gcs_upload.assert_not_called()
             feed_path = Path(info["feed_path"])
             self.assertTrue(feed_path.exists())
             root = ET.fromstring(feed_path.read_text(encoding="utf-8"))
