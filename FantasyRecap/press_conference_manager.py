@@ -397,6 +397,11 @@ PLAYER_TOKEN_STOPWORDS = {
     "patriots", "steelers", "commanders", "giants", "chargers", "hunter", "henry", "love",
     "gordon", "mitchell", "pierce", "sutton", "brooks", "sampson", "bryant", "douglas",
     "wright", "conner", "worthy", "elliott", "walker", "barkley", "london", "downs",
+    # Common English words that are also NFL player surnames (e.g., Isaiah Likely, Brenton Strange)
+    "likely", "strange", "cook", "hill", "hall", "king", "hunt", "rice", "ford", "bell",
+    "reed", "moss", "ward", "wood", "long", "strong", "smart", "green", "may", "hurt",
+    "best", "free", "good", "fine", "bold", "luck", "rich", "short", "sharp", "stone",
+    "cross", "force", "power", "miles", "parks", "burns", "mills", "payne", "rush",
 }
 
 

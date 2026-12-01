@@ -516,14 +516,16 @@ CRITICAL WRITING RULES FOR LIFELIKE SPORTS-RADIO BANTER:
    - **NEVER spoil post-week records early!** When discussing trades in Act 1, ONLY refer to each manager's **entering-Week-{week}** record (before this week's game was played).
    - When introducing any matchup in Act 2, frame both teams with the records they held **entering Week {week}** (e.g., "Alex came in at 5 and 5"), and ONLY state their updated post-week record ("moves to 6 and 5") AFTER revealing how the game played out!
 6. 100% FACTUAL ACCURACY & CALIBRATED DRAMA:
-   - Stick strictly to verified scores, playoff odds, Discord quotes, and players in the source below—never invent stats or injuries, never say "Data Sheet", and frame mid-game Discord trash talk against how the game actually ended.
+   - Stick strictly to verified scores, playoff odds, Discord quotes, and players in the source below—never invent stats, trades, or injuries, never say "Data Sheet", and frame mid-game Discord trash talk against how the game actually ended.
+   - BFL is a **16-team league with 9-man starting lineups** (NEVER say "12-man")! Always double-check each owner's exact Win/Loss odds and opponent on their own bullet line so you never assign one manager's percentage or opponent to someone else.
    - Match your dramatic framing to each team's ACTUAL playoff odds (e.g., don't say a loss "obliterated" a 6 and 4 team's playoff hopes if they still sit at 88% playoff odds—call it a missed chance at the #1 Bye or division lead!).
 """
     if week >= 12:
         if week <= 14:
             base_rules += """7. PLAYOFF CLINCHING, ELIMINATION & BFL LOSER'S BRACKET STAKES (WEEKS 12–14):
    - Always honor exact clinching and elimination tags in the source: celebrate teams that have **clinched the #1 Bye, their Division, or a Playoff berth** (never call a clinched team "fighting for survival"!).
-   - For teams mathematically **eliminated from the 7-team playoff field**, note clearly that they are headed to the **BFL Loser's Bracket**—and explain why those games STILL matter: in the BFL, the **winner of the Loser's Bracket gets first choice of what draft pick they want next year (almost always taking #1 overall), second place gets second choice, and it follows that exact pattern down the bracket!**
+   - For teams mathematically **eliminated from the 7-team playoff field**, note clearly that they are headed to the **BFL Loser's Bracket**—where the **winner earns first choice of what draft pick they want next year (almost always taking #1 overall), second gets second choice, and so on down the bracket!**
+   - **NO REPETITIVE RULE LECTURES:** Give the full Loser's Bracket draft-choice explanation AT MOST ONCE in an episode (save the full reminder for Standings or the very first eliminated team); in every other matchup segment, keep it to a crisp 5-word reference (e.g. "heading to the Loser's Bracket to fight for draft-pick priority")!
 """
         else:
             base_rules += f"""7. BFL PLAYOFF & LOSER'S BRACKET RULES (WEEK {week} — POSTSEASON EDITION):
@@ -708,12 +710,24 @@ TASK (SEGMENT {seg_num} OF {total_segs} — LOSER'S BRACKET: NEXT YEAR'S #1 DRAF
         # DEEP-DIVE 32-40 MINUTE MODE (Regular Season Weeks 1–14): 11 rich segments
         # (Act 1 Intro/Trades + 1 deep segment per matchup + Act 3A Standings/Divisions + Act 3B Next-Week Preview & Picks)
         total_segs = len(matchups) + 3
-        if trade_count <= 1:
-            act1_words = "200–270 words (12–16 snappy turns — keep it TIGHT and punchy! Once you finish breaking down the trade and roster context, IMMEDIATELY end the segment so we dive into Matchup 1—ZERO generic filler!)"
-        else:
-            act1_words = "380–480 words (20–26 turns — debate each trade, roster need, and give letter grades, then hand off immediately with ZERO generic filler!)"
+        if trade_count == 0:
+            p1 = f"""{base_rules}
 
-        p1 = f"""{base_rules}
+TASK (SEGMENT 1 OF {total_segs} — TIGHT COLD OPEN & WAIVER WIRE PULSE, 140–200 WORDS, 8–12 SNAPPY TURNS):
+- High-energy SportsCenter-style cold open welcoming BFL listeners to Week {week} of the Tuesday Morning Hangover (NO game score or post-week record spoilers yet!).
+- **ZERO TRADES HAPPENED THIS WEEK** — do NOT mention, invent, or refer to any trade or "deadline depth swap"!
+- Briefly set the late-season emotional stakes (without spoiling any Week {week} outcomes!), hit 1–2 notable waiver wire adds from Act 1 if listed, and hand off crisply on one short line ("Alright, let's crack open our first game.")!
+
+--- ACT 1 ---
+{sections['act1'][:3500]}
+"""
+        else:
+            if trade_count == 1:
+                act1_words = "200–270 words (12–16 snappy turns — keep it TIGHT and punchy! Once you finish breaking down the trade and roster context, IMMEDIATELY end the segment so we dive into Matchup 1—ZERO generic filler!)"
+            else:
+                act1_words = "380–480 words (20–26 turns — debate each trade, roster need, and give letter grades, then hand off immediately with ZERO generic filler!)"
+
+            p1 = f"""{base_rules}
 
 TASK (SEGMENT 1 OF {total_segs} — COLD OPEN & TRADE DESK, {act1_words}):
 - Energetic SportsCenter-style cold open welcoming BFL listeners to Week {week} of the Tuesday Morning Hangover (NO game score or post-week record spoilers yet!).
@@ -782,6 +796,15 @@ TASK (CONTINUATION — ADD ~320–400 WORDS / 14–18 TURNS TO THIS SAME MATCHUP
         act3_standings_only = next_wk_split[0][:20000]
         act3_next_week_only = next_wk_split[1][:8000] if len(next_wk_split) > 1 else act3_text[-8000:]
 
+        # Build a compact factual crib sheet (This Week's 8 Final Scores) for BOTH Segment 10 (Standings)
+        # AND Segment 11 (Next-Week Preview) so Chris & Dave NEVER mix up who beat whom this week!
+        results_crib_lines = []
+        for m_blk in matchups:
+            first_ln = next((ln.strip() for ln in m_blk.splitlines() if ln.strip()), "")
+            if first_ln:
+                results_crib_lines.append(f"- {first_ln.lstrip('#').strip()}")
+        results_crib = "\n".join(results_crib_lines)
+
         seg_standings_num = total_segs - 1
         if week == 14:
             p_standings = f"""{base_rules}
@@ -792,6 +815,9 @@ TASK (SEGMENT {seg_standings_num} OF {total_segs} — FINAL REGULAR SEASON STAND
 - Clearly frame the **9-team Loser's Bracket** (Seeds #8–#16): explain that their season isn't over because in the BFL, **the winner of the Loser's Bracket gets first choice of next year's draft pick (usually #1 overall), second gets second choice, and it follows that exact pattern down the bracket!**
 - End cleanly setting up the Week 15 Playoff Quarterfinals & Loser's Bracket preview!
 
+--- VERIFIED WEEK {week} FINAL RESULTS CRIB SHEET (DO NOT MIX UP OPPONENTS!) ---
+{results_crib}
+
 --- ACT 3A (FINAL STANDINGS & LOCKED BRACKET) ---
 {act3_standings_only}
 """
@@ -800,26 +826,20 @@ TASK (SEGMENT {seg_standings_num} OF {total_segs} — FINAL REGULAR SEASON STAND
 
 TASK (SEGMENT {seg_standings_num} OF {total_segs} — POST-WEEK {week} STANDINGS, CLINCHING STATUS, ALL 4 DIVISION RACES & PLAYOFF PICTURE, TARGET 720–850 WORDS, 32–40 TURNS):
 - Now that all 8 games are in the books, zoom out across the entire league!{_continuity_hint(prev_label)}
-- Call out anyone who has **clinched the #1 Bye, a Division Crown, or a Playoff berth**, plus anyone mathematically **eliminated into the Loser's Bracket** (reminding listeners that winning the Loser's Bracket earns 1st choice of next year's draft pick, usually #1 overall!).
-- Spotlight the biggest **18-Year Legacy & History-Making Storylines** from the `📜 LEGACY, DROUGHTS & HISTORY-MAKING STORYLINES` section below—first-ever playoff chases, 5-year and 9-year droughts snapping, elusive first-ever titles & division crowns, Super Bowl revenge scars, and late-season collapses!
+- Call out anyone who has **clinched the #1 Bye, a Division Crown, or a Playoff berth**, plus anyone mathematically **eliminated into the Loser's Bracket** (this is the right spot to give one crisp reminder that winning the Loser's Bracket earns 1st choice of next year's draft pick!).
+- Spotlight the biggest **18-Year Legacy & History-Making Storylines** from the `📜 LIVE CONTENDER LEGACY` section below—only hyping live contenders!
 - Unpack ALL FOUR Division Races (North, South, East, West) thoroughly—who leads, who holds tiebreakers, and which divisions could send multiple Wild Cards.
 - Break down the #1 Seed First-Round Bye race, the 7-team Wild Card cutline (#5–#7 vs. First Team Out #8–#11), surging/freefalling streaks, and the league's biggest Lucky vs. Unlucky scoring profiles (PF vs. PA).
 - End cleanly setting up the Week {week + 1} preview ("Now let's look ahead to Week {week + 1} and the biggest games on the slate.").
+
+--- VERIFIED WEEK {week} FINAL RESULTS CRIB SHEET (DO NOT MIX UP OPPONENTS!) ---
+{results_crib}
 
 --- ACT 3A (STANDINGS, BRACKET & DIVISION RACES) ---
 {act3_standings_only}
 """
         st_key = f"seg{seg_standings_num:02d}_standings_outro"
         segments.append((st_key, _get_or_write_segment(st_key, f"[{seg_standings_num}/{total_segs}] Writing All 4 Division Races & Playoff Picture", p_standings, min_words=260)))
-
-        # Build a compact factual crib sheet for Segment 11 (This Week's 8 Final Scores + Live Contender Legacy)
-        # so Chris & Dave NEVER mix up who beat whom this week or swap two managers' legacy droughts!
-        results_crib_lines = []
-        for m_blk in matchups:
-            first_ln = next((ln.strip() for ln in m_blk.splitlines() if ln.strip()), "")
-            if first_ln:
-                results_crib_lines.append(f"- {first_ln.lstrip('#').strip()}")
-        results_crib = "\n".join(results_crib_lines)
 
         leg_match = re.search(
             r"(## 📜 LIVE CONTENDER LEGACY.*?)(?=\n## |\Z)",
