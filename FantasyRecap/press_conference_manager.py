@@ -644,6 +644,76 @@ def attribute_discord_chatter_to_matchups(detailed_chatter: list, matchups: list
     return per_matchup_quotes
 
 
+def extract_trade_desk_discord_chatter(detailed_chatter: list, recent_trades: list) -> tuple:
+    """
+    Separates Discord messages about this week's trades, trade-deadline drama, collusion/veto
+    debates, and Trade Commission complaints so they can be featured in Act 1 (Trade Desk)
+    instead of getting scattered or lost inside Act 2 matchup boxes.
+    Returns `(trade_desk_msgs, remaining_matchup_msgs)`.
+    """
+    if not detailed_chatter or not recent_trades:
+        return [], list(detailed_chatter or [])
+
+    trade_keywords = (
+        "trade", "trading", "traded", "veto", "collusion", "colluding",
+        "trade commission", "commission", "deadline", "fleece", "fleeced",
+        "lopsided", "charitable donation", "tanking", "handing ", "trade grade",
+        "push up the trade", "elimination trade", "eliminated team", "dumping",
+    )
+    traded_players = set()
+    for tr in recent_trades:
+        for p in tr.get("a_sends", []) + tr.get("b_sends", []):
+            p_nm = (p.get("name") or "").strip().lower()
+            if p_nm:
+                traded_players.add(p_nm)
+
+    # First pass: flag direct trade/controversy messages
+    direct_idx = set()
+    for idx, d in enumerate(detailed_chatter):
+        txt = (d.get("text") or "").lower()
+        chan = (d.get("channel_name") or "").lower()
+        if "trade" in chan:
+            direct_idx.add(idx)
+            continue
+        if any(kw in txt for kw in trade_keywords):
+            direct_idx.add(idx)
+            continue
+        if any(pn in txt for pn in traded_players) and any(w in txt for w in ("deal", "swap", "robbery", "robbed", "steal", "fair", "unfair", "give", "gave", "sent", "got")):
+            direct_idx.add(idx)
+
+    # Second pass: include tight conversation follow-ups in the same channel (<= 3 min after a flagged trade msg)
+    # when replying to a trade message or continuing the trade-commission thread
+    selected_idx = set(direct_idx)
+    for idx, d in enumerate(detailed_chatter):
+        if idx in selected_idx:
+            continue
+        rep_txt = (d.get("reply_to_text") or "").lower()
+        if rep_txt and any(kw in rep_txt for kw in trade_keywords):
+            selected_idx.add(idx)
+            continue
+        dt_cur = d.get("dt_ct")
+        if not dt_cur:
+            continue
+        for prev_i in range(max(0, idx - 2), idx):
+            if prev_i in direct_idx:
+                prev_d = detailed_chatter[prev_i]
+                dt_prev = prev_d.get("dt_ct")
+                if (
+                    prev_d.get("channel_name") == d.get("channel_name")
+                    and dt_prev
+                    and 0 <= (dt_cur - dt_prev).total_seconds() <= 180
+                    and not d.get("bot_context")
+                ):
+                    txt_l = (d.get("text") or "").lower()
+                    if any(w in txt_l for w in ("that", "bar", "rule", "vote", "league", "person", "other one", "not", "accusing", "clear", "agree", "disagree", "bs", "wild", "crazy")):
+                        selected_idx.add(idx)
+                        break
+
+    trade_msgs = [d for i, d in enumerate(detailed_chatter) if i in selected_idx]
+    remaining_msgs = [d for i, d in enumerate(detailed_chatter) if i not in selected_idx]
+    return trade_msgs, remaining_msgs
+
+
 def harvest_real_quotes_from_discord(channel_id: str = None, week_num: int = None, lookback_days: float = 6.5) -> dict:
     """
     Pulls recent messages from Discord and maps them to BFL owners with full timestamps,

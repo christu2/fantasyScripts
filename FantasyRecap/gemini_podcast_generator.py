@@ -510,13 +510,16 @@ CRITICAL WRITING RULES FOR LIFELIKE SPORTS-RADIO BANTER:
    - After introducing someone once, use their first name or nickname (`Nick`, `Dino`, `Blake`, `Lukose`, `Thor`, `Nael`, `Samran`) instead of repeating their full first+last name every turn!
 4. CLEAN DIGITS, SPOKEN RECORDS & ZERO FORMATTING:
    - Write scores and percentages as clean digits (`111.5`, `88.2%`, `Week {week}`)—NEVER spell scores out in words!
+   - When citing 3-digit rushing/receiving yardage (like `144` or `184` yards), ALWAYS place it naturally inside a phrase (`"ran for 144 yards"`, `"racked up 184 yards"`)—NEVER start a speaker's turn with bare leading digits (`"144 rushing yards..."`) so TTS never misreads the number!
    - **ALWAYS write Win-Loss records and all-time H2H series records with the word `"and"` (`6 and 5`, `4 and 6`, `10 and 1`, `12 and 10`)—NEVER hyphenated (`6-5`)**, so the hosts always say "six and five" instead of "six five"!
    - Output ONLY `Chris: ...` and `Dave: ...` lines. Zero markdown (`**bold**`, `*italics*`), zero emojis, zero bracketed stage directions.
 5. ZERO RECORD SPOILERS & ENTERING-THE-WEEK FRAMING:
    - **NEVER spoil post-week records early!** When discussing trades in Act 1, ONLY refer to each manager's **entering-Week-{week}** record (before this week's game was played).
    - When introducing any matchup in Act 2, frame both teams with the records they held **entering Week {week}** (e.g., "Alex came in at 5 and 5"), and ONLY state their updated post-week record ("moves to 6 and 5") AFTER revealing how the game played out!
-6. 100% FACTUAL ACCURACY & CALIBRATED DRAMA:
+6. 100% FACTUAL ACCURACY, ACQUISITION PROVENANCE & CALIBRATED DRAMA:
    - Stick strictly to verified scores, playoff odds, Discord quotes, and players in the source below—never invent stats, trades, or injuries, never say "Data Sheet", and frame mid-game Discord trash talk against how the game actually ended.
+   - **ACQUISITION PROVENANCE (DRAFTED vs. TRADED vs. WAIVERS):** NEVER credit an owner for "drafting" a player unless the Scoreboard says `Drafted by <Owner>`! If the Scoreboard says `Acquired via Wk X TRADE from <PrevOwner>` or `Waiver/FA Pickup`, credit the trade or waiver claim accurately!
+   - **EXPLAIN *WHY* PLAYOFF ODDS ARE HIGH/LOW & NO FAKE BYE CLAIMS:** When citing high playoff odds (`80%+`), briefly explain WHY using the `*(Why: ...)*` note (e.g., 2-0 H2H sweep tiebreaker, division lead with 2 weeks left, PF cushion). NEVER claim a team controls or is chasing a First-Round Bye unless their `#1 Bye` odds are `>= 5%`!
    - BFL is a **16-team league with 9-man starting lineups** (NEVER say "12-man")! Always double-check each owner's exact Win/Loss odds and opponent on their own bullet line so you never assign one manager's percentage or opponent to someone else.
    - Match your dramatic framing to each team's ACTUAL playoff odds (e.g., don't say a loss "obliterated" a 6 and 4 team's playoff hopes if they still sit at 88% playoff odds—call it a missed chance at the #1 Bye or division lead!).
 """
@@ -524,6 +527,7 @@ CRITICAL WRITING RULES FOR LIFELIKE SPORTS-RADIO BANTER:
         if week <= 14:
             base_rules += """7. PLAYOFF CLINCHING, ELIMINATION & BFL LOSER'S BRACKET STAKES (WEEKS 12–14):
    - Always honor exact clinching and elimination tags in the source: celebrate teams that have **clinched the #1 Bye, their Division, or a Playoff berth** (never call a clinched team "fighting for survival"!).
+   - **ALREADY ELIMINATED vs. NEWLY ELIMINATED:** Check whether a team is tagged `ALREADY ELIMINATED BEFORE WEEK` vs. `NEWLY ELIMINATED THIS WEEK`! NEVER say a team that entered the week at `0.0%` was "fighting for their playoff life" or "officially eliminated this week"—they were already eliminated heading in and are playing spoiler / Loser's Bracket pride!
    - For teams mathematically **eliminated from the 7-team playoff field**, note clearly that they are headed to the **BFL Loser's Bracket**—where the **winner earns first choice of what draft pick they want next year (almost always taking #1 overall), second gets second choice, and so on down the bracket!**
    - **NO REPETITIVE RULE LECTURES:** Give the full Loser's Bracket draft-choice explanation AT MOST ONCE in an episode (save the full reminder for Standings or the very first eliminated team); in every other matchup segment, keep it to a crisp 5-word reference (e.g. "heading to the Loser's Bracket to fight for draft-pick priority")!
 """
@@ -585,17 +589,48 @@ TASK (SAMPLE PART 2 OF 2 — HEADLINE MATCHUP SHOWCASE, ~340–400 words, 18–2
         segments.append(("sample_headline_matchup", s2))
         return segments
 
+    episode_aired_facts: List[str] = []
+    episode_fact_sigs: set = set()
+    _intra_fact_re = re.compile(
+        r"\b(drought|never finished|only once|career[- ]?(?:high|best|worst|wins)|"
+        r"without a (?:ring|single championship|division)|super bowl|since 20\d\d|"
+        r"loser's bracket|first choice of|112 career|107\.5|108 points|wooden spoon|"
+        r"bridesmaid|fourteen seasons|fifteen seasons|sixteen seasons|seventeen seasons|"
+        r"eighteen (?:years|seasons)|franchise record|highest[- ]?scoring season)\b",
+        flags=re.IGNORECASE,
+    )
+
+    def _record_episode_facts(seg_text: str) -> None:
+        for ln in (seg_text or "").splitlines():
+            body = re.sub(r"^(Chris|Dave):\s*", "", ln.strip()).strip()
+            if len(body) < 30 or not _intra_fact_re.search(body):
+                continue
+            sig = re.sub(r"[^a-z0-9]+", " ", body.lower()).strip()[:44]
+            if sig not in episode_fact_sigs:
+                episode_fact_sigs.add(sig)
+                episode_aired_facts.append(body[:160])
+
     def _continuity_hint(prev_label: str) -> str:
-        if not prev_label:
-            return ""
-        return (
-            f"\nCONTINUITY: We just finished `{prev_label}`. Jump STRAIGHT into the new matchup/topic below—"
-            f"do NOT re-introduce the show, do NOT echo or repeat the previous closing line, and NEVER use tired "
-            f"cliché transitions like 'flip the page' or 'keep this train rolling'!"
-        )
+        parts = []
+        if prev_label:
+            parts.append(
+                f"\nCONTINUITY: We just finished `{prev_label}`. Jump STRAIGHT into the new matchup/topic below—"
+                f"do NOT re-introduce the show, do NOT echo or repeat the previous closing line, and NEVER use tired "
+                f"cliché transitions like 'flip the page' or 'keep this train rolling'!"
+            )
+        if episode_aired_facts:
+            recent_block = "\n".join(f"  - {f}" for f in episode_aired_facts[-14:])
+            parts.append(
+                "\n🚫 INTRA-EPISODE ANTI-REPETITION (ALREADY MENTIONED EARLIER IN THIS VERY EPISODE — DO NOT REPEAT VERBATIM!):\n"
+                "  Listeners JUST heard these exact facts/rules in earlier segments of THIS episode. Do NOT re-explain them from scratch—"
+                "either skip repeating them or use a 4-word callback!\n"
+                + recent_block
+            )
+        return "".join(parts)
 
     matchups = sections["matchups"]
     trade_count = sections["act1"].count("#### 🔄 Trade")
+    has_trade_controversy = "DISCORD TRADE DESK CONTROVERSY" in sections["act1"]
 
     if length_mode == "deep":
         # PLAYOFF EDITION (Weeks 15–17): Spotlight WINNERS_BRACKET Championship games with dedicated deep-dives,
@@ -708,8 +743,11 @@ TASK (SEGMENT {seg_num} OF {total_segs} — LOSER'S BRACKET: NEXT YEAR'S #1 DRAF
                 return segments
 
         # DEEP-DIVE 32-40 MINUTE MODE (Regular Season Weeks 1–14): 11 rich segments
-        # (Act 1 Intro/Trades + 1 deep segment per matchup + Act 3A Standings/Divisions + Act 3B Next-Week Preview & Picks)
-        total_segs = len(matchups) + 3
+        # (Act 1 Intro/Trades [1 or 2 segments on Trade Deadline Frenzy weeks!] + 1 deep segment per matchup + Act 3A Standings/Divisions + Act 3B Next-Week Preview & Picks)
+        split_trade_frenzy = trade_count >= 4
+        act1_seg_count = 2 if split_trade_frenzy else 1
+        total_segs = len(matchups) + 2 + act1_seg_count
+
         if trade_count == 0:
             p1 = f"""{base_rules}
 
@@ -721,27 +759,73 @@ TASK (SEGMENT 1 OF {total_segs} — TIGHT COLD OPEN & WAIVER WIRE PULSE, 140–2
 --- ACT 1 ---
 {sections['act1'][:3500]}
 """
+            s1_txt = _get_or_write_segment("seg01_intro_trades", f"[1/{total_segs}] Writing Tight Cold Open (0 trades)", p1, min_words=110)
+            segments.append(("seg01_intro_trades", s1_txt))
+            _record_episode_facts(s1_txt)
+            prev_label = "the Cold Open"
+        elif split_trade_frenzy:
+            # BIG TRADE DEADLINE FRENZY (4+ trades!): Split Act 1 into TWO unhurried, high-voltage segments
+            # so Chris & Dave unpack EVERY major deal AND dive deep into the Discord collusion / Trade Commission controversy!
+            act1_full = sections["act1"][:16000]
+            p1a = f"""{base_rules}
+
+TASK (SEGMENT 1 OF {total_segs} — COLD OPEN & TRADE DEADLINE FRENZY PART 1, TARGET 560–680 WORDS, 26–34 HIGH-ENERGY TURNS):
+- High-energy broadcast open welcoming BFL listeners to Week {week} of the Tuesday Morning Hangover — **this was a MASSIVE {trade_count}-trade Trade Deadline week, so DO NOT RUSH IT!** (NO Week {week} game score or post-week record spoilers yet!)
+- Break down the FIRST HALF of the trades below in genuine, unhurried sports-talk detail: explain BOTH sides' roster/playoff strategy using ONLY their **entering-Week-{week}** records, flag when an eliminated or longshot team is shipping star talent to a title contender, and debate who won each deal!
+- End naturally setting up Part 2 ("And hold on, because we haven't even gotten to the trades that completely set the Discord chat on fire!").
+
+--- ACT 1 (ALL {trade_count} TRADES & DISCORD CONTROVERSY) ---
+{act1_full}
+"""
+            s1a_txt = _get_or_write_segment("seg01a_intro_trades_pt1", f"[1/{total_segs}] Writing Trade Deadline Frenzy Part 1 ({trade_count} trades)", p1a, min_words=280)
+            segments.append(("seg01a_intro_trades_pt1", s1a_txt))
+            _record_episode_facts(s1a_txt)
+
+            p1b = f"""{base_rules}
+
+TASK (SEGMENT 2 OF {total_segs} — TRADE DEADLINE FRENZY PART 2 & DISCORD CONTROVERSY / TRADE COMMISSION DEBATE, TARGET 560–680 WORDS, 26–34 HIGH-ENERGY TURNS):
+- Jump STRAIGHT into the remaining trades and the **Discord Trade Controversy / Collusion / Trade Commission debate** (NO re-intro!).{_continuity_hint("Trade Deadline Frenzy Part 1")}
+- Cover the remaining deals NOT already broken down in Part 1 using ONLY **entering-Week-{week}** records (NO Week {week} score spoilers!).
+- **DIVE HEADFIRST INTO THE DISCORD CONTROVERSY:** Quote the real timestamped Discord complaints, accusations, ChatGPT roasts, apologies, and Nick's Commissioner/Trade Commission defense verbatim! Have Chris and Dave genuinely debate BOTH sides (is the "only veto clear collusion" bar right, or should the BFL vote to move up the trade deadline next offseason so eliminated teams can't fuel title contenders?).
+- End crisply on a clean handoff into the Week {week} games ("Alright, enough trade-desk fireworks—let's see how all these rosters actually held up on the field!").
+
+--- ACT 1 (ALL {trade_count} TRADES & DISCORD CONTROVERSY) ---
+{act1_full}
+"""
+            s1b_txt = _get_or_write_segment("seg01b_intro_trades_pt2", f"[2/{total_segs}] Writing Trade Deadline Controversy & Fallout Part 2", p1b, min_words=280)
+            segments.append(("seg01b_intro_trades_pt2", s1b_txt))
+            _record_episode_facts(s1b_txt)
+            prev_label = "the Trade Deadline Frenzy & Controversy Debate"
         else:
-            if trade_count == 1:
-                act1_words = "200–270 words (12–16 snappy turns — keep it TIGHT and punchy! Once you finish breaking down the trade and roster context, IMMEDIATELY end the segment so we dive into Matchup 1—ZERO generic filler!)"
+            if trade_count == 1 and not has_trade_controversy:
+                act1_words = "200–270 words (12–16 snappy turns — keep it tight and punchy, then hand off into Matchup 1!)"
+                act1_min = 110
+                act1_slice = 5000
             else:
-                act1_words = "380–480 words (20–26 turns — debate each trade, roster need, and give letter grades, then hand off immediately with ZERO generic filler!)"
+                act1_words = (
+                    f"520–680 words (24–32 lively turns — {trade_count} trades + Discord reactions! Do NOT rush through these deals: "
+                    "debate each trade's entering-week roster strategy, quote any Discord trade complaints/controversy verbatim, and grade the winners/losers!)"
+                )
+                act1_min = 240
+                act1_slice = 12000
 
             p1 = f"""{base_rules}
 
 TASK (SEGMENT 1 OF {total_segs} — COLD OPEN & TRADE DESK, {act1_words}):
 - Energetic SportsCenter-style cold open welcoming BFL listeners to Week {week} of the Tuesday Morning Hangover (NO game score or post-week record spoilers yet!).
-- Debate this week's trade(s): break down BOTH sides' roster strategy using ONLY their **entering-Week-{week}** records (NEVER mention their post-Week-{week} records here!), explain the REAL positional/injury/bye-week crunch behind each manager's move, and calibrate your tone strictly to `Trade Magnitude` (if it's a `Depth / Role-Player Swap`, treat it as a savvy, practical spot-start/depth move—NEVER call a role-player swap a "blockbuster"!). Skip minor waiver cuts unless hilarious.
-- End crisply on a single short handoff line ("Alright, let's crack open our first game.") — do NOT pad extra filler lines!
+- Debate this week's trade(s): break down BOTH sides' roster strategy using ONLY their **entering-Week-{week}** records (NEVER mention their post-Week-{week} records here!), explain the REAL positional/injury/bye-week crunch behind each manager's move, calibrate your tone to `Trade Magnitude`, and weave in any Discord trade reactions or controversy listed under `🔥 DISCORD TRADE DESK CONTROVERSY`! Skip minor waiver cuts unless hilarious.
+- End crisply on a single short handoff line ("Alright, let's crack open our first game.")!
 
 --- ACT 1 ---
-{sections['act1'][:4500]}
+{sections['act1'][:act1_slice]}
 """
-        segments.append(("seg01_intro_trades", _get_or_write_segment("seg01_intro_trades", f"[1/{total_segs}] Writing Tight Cold Open & Trade Desk ({trade_count} trade(s) detected)", p1, min_words=110)))
-        prev_label = "the Cold Open & Trade Desk"
+            s1_txt = _get_or_write_segment("seg01_intro_trades", f"[1/{total_segs}] Writing Cold Open & Trade Desk ({trade_count} trade(s) detected)", p1, min_words=act1_min)
+            segments.append(("seg01_intro_trades", s1_txt))
+            _record_episode_facts(s1_txt)
+            prev_label = "the Cold Open & Trade Desk"
 
         for idx, m_block in enumerate(matchups, 1):
-            seg_num = idx + 1
+            seg_num = idx + act1_seg_count
             trimmed_m = _trim_matchup_for_script(m_block, max_chars=10500)
             m_title = trimmed_m.splitlines()[0].replace("### 🏟️", "").strip() if trimmed_m else f"Matchup {idx}"
             prompt_m = f"""{base_rules}
@@ -788,6 +872,7 @@ TASK (CONTINUATION — ADD ~320–400 WORDS / 14–18 TURNS TO THIS SAME MATCHUP
                         cache_file.write_text(seg_txt + "\n", encoding="utf-8")
 
             segments.append((seg_key, seg_txt))
+            _record_episode_facts(seg_txt)
             prev_label = m_title
 
         # Split Act 3 into TWO rich closing segments so Standings & Next Week each breathe (~3.5-4 min each!)
@@ -839,7 +924,10 @@ TASK (SEGMENT {seg_standings_num} OF {total_segs} — POST-WEEK {week} STANDINGS
 {act3_standings_only}
 """
         st_key = f"seg{seg_standings_num:02d}_standings_outro"
-        segments.append((st_key, _get_or_write_segment(st_key, f"[{seg_standings_num}/{total_segs}] Writing All 4 Division Races & Playoff Picture", p_standings, min_words=260)))
+        st_txt = _get_or_write_segment(st_key, f"[{seg_standings_num}/{total_segs}] Writing All 4 Division Races & Playoff Picture", p_standings, min_words=260)
+        segments.append((st_key, st_txt))
+        _record_episode_facts(st_txt)
+        prev_label = "the Post-Week Standings & Division Races"
 
         leg_match = re.search(
             r"(## 📜 LIVE CONTENDER LEGACY.*?)(?=\n## |\Z)",
@@ -851,7 +939,7 @@ TASK (SEGMENT {seg_standings_num} OF {total_segs} — POST-WEEK {week} STANDINGS
         p_preview = f"""{base_rules}
 
 TASK (FINAL SEGMENT {total_segs} OF {total_segs} — WEEK {week + 1} MATCHUP PREVIEW, LEVERAGE SWINGS & BOLD PICKS, TARGET 700–820 WORDS, 30–38 TURNS):
-- Jump STRAIGHT into previewing Week {week + 1} (NO re-intro!).
+- Jump STRAIGHT into previewing Week {week + 1} (NO re-intro!).{_continuity_hint(prev_label)}
 - Spotlight the 4–5 highest-leverage Week {week + 1} matchups: cite the exact Win vs. Loss Monte Carlo playoff leverage swings, division/rivalry stakes, and verified legacy context from the Crib Sheet below (NEVER mix up who beat whom in Week {week} or swap two owners' division-title vs. ring droughts!).
 - Have Chris and Dave debate and lock in bold picks (including an Upset of the Week pick!) before wrapping with a memorable, funny Tuesday Morning Hangover sign-off ("Good luck on the waiver wire, BFL...").
 
@@ -1296,6 +1384,7 @@ def assemble_packaged_episode(
     mp3_path: Path,
     *,
     bumper_after_indices: Optional[List[int]] = None,
+    game_bumper_after_indices: Optional[List[int]] = None,
     enable_packaging: bool = True,
     pause_ms: int = 600,
     bitrate: str = "128k",
@@ -1306,7 +1395,8 @@ def assemble_packaged_episode(
       2. Runs TWO-PASS LINEAR `loudnorm` (-16 LUFS, -1.5 dBTP) per chunk at 44.1kHz stereo
          so every segment has identical studio volume with ZERO dynamic pumping or warble
       3. Mixes broadcast show packaging (`intro_theme` fading cleanly under Chris's open,
-         crisp `act_bumper` stingers between acts, and resolving `outro_theme`)
+         full `act_bumper` stingers between major acts, crisp `game_bumper` chimes between
+         individual Act 2 game segments, and resolving `outro_theme`)
       4. Encodes final 44.1kHz stereo 128 kbps MP3
     Returns `(mp3_path, final_duration_sec)`.
     """
@@ -1318,6 +1408,7 @@ def assemble_packaged_episode(
 
     sr_out = 44100
     bumper_set = set(bumper_after_indices or [])
+    game_bumper_set = set(game_bumper_after_indices or []) - bumper_set
     mp3_path.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -1356,6 +1447,7 @@ def assemble_packaged_episode(
             assets = get_packaging_assets()
             intro_arr = _load_audio_as_stereo_f32(assets["intro"], sample_rate=sr_out) * 0.62
             bumper_arr = _load_audio_as_stereo_f32(assets["bumper"], sample_rate=sr_out) * 0.52
+            game_bumper_arr = _load_audio_as_stereo_f32(assets["game_bumper"], sample_rate=sr_out) * 0.46
             outro_arr = _load_audio_as_stereo_f32(assets["outro"], sample_rate=sr_out) * 0.58
 
             # Intro theme plays 2.4s solo, then ducks gently under the start of Chunk 1!
@@ -1374,9 +1466,13 @@ def assemble_packaged_episode(
 
             pre_b = np.zeros((int(0.35 * sr_out), 2), dtype=np.float32)
             post_b = np.zeros((int(0.25 * sr_out), 2), dtype=np.float32)
+            pre_gb = np.zeros((int(0.38 * sr_out), 2), dtype=np.float32)
+            post_gb = np.zeros((int(0.30 * sr_out), 2), dtype=np.float32)
             for idx in range(1, len(norm_chunks)):
                 if (idx - 1) in bumper_set:
                     pieces.extend([pre_b, bumper_arr, post_b, norm_chunks[idx]])
+                elif (idx - 1) in game_bumper_set:
+                    pieces.extend([pre_gb, game_bumper_arr, post_gb, norm_chunks[idx]])
                 else:
                     pieces.extend([pause_arr, norm_chunks[idx]])
 
@@ -1524,17 +1620,24 @@ def run_generator(
                 print(f"💾 Saved dialogue script ({total_w:,} words • ~{total_w / 195:.1f} min est): {script_out}")
 
             tts_chunks = []
+            game_bumper_after_indices: List[int] = []
             for seg_idx, (seg_name, seg_text) in enumerate(segments):
                 seg_chunks = split_script_into_tts_chunks(seg_text, max_words=chunk_word_cap)
                 if not seg_chunks:
                     continue
-                # Insert a clean broadcast act bumper right before Act 3 (standings/outro)
+                # Insert a full broadcast act bumper right before Act 3 (standings/outro)
                 if "standings_outro" in seg_name and tts_chunks:
                     bumper_after_indices.append(len(tts_chunks) - 1)
                 tts_chunks.extend(seg_chunks)
-                # Insert a clean broadcast act bumper right after Act 1 (intro/trades)
-                if "intro_trades" in seg_name and seg_idx < len(segments) - 1:
-                    bumper_after_indices.append(len(tts_chunks) - 1)
+                # Insert a full broadcast act bumper right after Act 1 (single intro/trades or Part 2 of Trade Frenzy)
+                if ("intro_trades" in seg_name and "pt1" not in seg_name) or "trades_controversy_pt2" in seg_name or "playoff_intro" in seg_name:
+                    if seg_idx < len(segments) - 1:
+                        bumper_after_indices.append(len(tts_chunks) - 1)
+                # Insert a crisp game-transition chime after EVERY Act 2 matchup segment so listeners hear
+                # a clean break between games!
+                elif any(k in seg_name for k in ("_matchup_", "_playoff_wb_", "_playoff_consol", "_losers_bracket")):
+                    if seg_idx < len(segments) - 1:
+                        game_bumper_after_indices.append(len(tts_chunks) - 1)
 
         if not tts_chunks:
             raise RuntimeError("No valid `Chris:` / `Dave:` dialogue lines found to synthesize.")
@@ -1600,6 +1703,7 @@ def run_generator(
         pcm_results,
         mp3_out,
         bumper_after_indices=bumper_after_indices,
+        game_bumper_after_indices=game_bumper_after_indices if "game_bumper_after_indices" in locals() else None,
         enable_packaging=enable_packaging,
         pause_ms=650 if length_mode != "sample" else 450,
         bitrate="128k",

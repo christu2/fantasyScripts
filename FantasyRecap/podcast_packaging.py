@@ -204,6 +204,30 @@ def synthesize_act_bumper(path: Path) -> Path:
     return _write_stereo_wav(_normalize_peak(out, target_db=-7.5), path)
 
 
+def synthesize_game_bumper(path: Path) -> Path:
+    """
+    Synthesizes a crisp, punchy 0.80s matchup-transition chime/wipe used between
+    individual Act 2 game segments so listeners hear a clear break between matchups
+    without feeling heavy like a full act break.
+    """
+    dur = 0.80
+    buf = np.zeros((int(SAMPLE_RATE * dur), 2), dtype=np.float64)
+
+    # Clean ascending 2-note sports-desk chime (G4 -> D5 -> G5 soft sparkle) + light tap
+    _add_at(buf, _kick_hit(dur=0.12, amp=0.14), 0.0)
+    _add_at(buf, _rhodes_note(392.00, 0.32, amp=0.10, pan=-0.25), 0.0)
+    _add_at(buf, _rhodes_note(587.33, 0.55, amp=0.115, pan=0.20), 0.11)
+    _add_at(buf, _rhodes_note(783.99, 0.58, amp=0.075, pan=0.35), 0.16)
+
+    out = _apply_simple_reverb(buf, wet=0.20)
+    fi = int(0.010 * SAMPLE_RATE)
+    out[:fi] *= np.linspace(0.0, 1.0, fi)[:, None]
+    fo = int(0.32 * SAMPLE_RATE)
+    out[-fo:] *= (np.linspace(1.0, 0.0, fo) ** 1.8)[:, None]
+
+    return _write_stereo_wav(_normalize_peak(out, target_db=-8.5), path)
+
+
 def synthesize_outro_theme(path: Path) -> Path:
     """Synthesizes a warm 4.2s closing broadcast resolution theme."""
     dur = 4.2
@@ -242,6 +266,7 @@ def get_packaging_assets(regenerate: bool = False) -> Dict[str, Path]:
     specs = {
         "intro": ("intro_theme", synthesize_intro_theme),
         "bumper": ("act_bumper", synthesize_act_bumper),
+        "game_bumper": ("game_bumper", synthesize_game_bumper),
         "outro": ("outro_theme", synthesize_outro_theme),
     }
     resolved: Dict[str, Path] = {}

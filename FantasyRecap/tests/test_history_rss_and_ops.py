@@ -594,6 +594,75 @@ class TestProcessLockAndRSSBuilder(unittest.TestCase):
             # Week 1 returns empty cleanly
             self.assertEqual(build_previous_episodes_memory(2026, 1, output_dir=td), "")
 
+    def test_acquisition_provenance_h2h_first_year_already_eliminated_and_trade_controversy(self):
+        from FantasyRecap.generate_notebook_payload import (
+            _format_acquisition_provenance,
+            build_completed_matchup_h2h_tidbit,
+            classify_bfl_clinch_status,
+        )
+        from FantasyRecap.press_conference_manager import extract_trade_desk_discord_chatter
+
+        # 1. Acquisition provenance: Drafted vs. Traded vs. Waiver/FA
+        drafted_ctx = {
+            "owner_team_id": 1, "owner_name": "Tommy Ehrlich",
+            "drafted_by_team_id": 1, "drafted_by_owner": "Tommy Ehrlich",
+            "acquisition_type": "DRAFT", "draft_pick": 42, "draft_round": 3, "pos_draft_rank": 22,
+        }
+        self.assertIn("Drafted by Tommy Ehrlich at BFL Pick #42", _format_acquisition_provenance(drafted_ctx, "RB"))
+
+        traded_ctx = {
+            "owner_team_id": 2, "owner_name": "Daniel Kruszewski",
+            "drafted_by_team_id": 7, "drafted_by_owner": "Abe Thomas",
+            "acquisition_type": "TRADE", "draft_pick": 14, "draft_round": 1, "pos_draft_rank": 1,
+            "acquired_via_trade_week": 13, "acquired_from_owner": "Abe Thomas",
+        }
+        tr_lbl = _format_acquisition_provenance(traded_ctx, "QB")
+        self.assertIn("Acquired via Wk 13 TRADE from Abe Thomas", tr_lbl)
+        self.assertIn("by Abe Thomas", tr_lbl)
+
+        waiver_ctx = {
+            "owner_team_id": 1, "owner_name": "Tommy Ehrlich",
+            "drafted_by_team_id": 5, "drafted_by_owner": "Nick Christus",
+            "acquisition_type": "ADD", "draft_pick": 215, "draft_round": 14, "pos_draft_rank": 26,
+        }
+        wv_lbl = _format_acquisition_provenance(waiver_ctx, "QB")
+        self.assertIn("Waiver/FA Pickup", wv_lbl)
+        self.assertIn("NOT drafted by Tommy Ehrlich", wv_lbl)
+
+        # 2. H2H first-meeting year (NEVER hardcoded "since 2008" for a 2026 rookie!)
+        h2h = {
+            tuple(sorted(["Nael Ahmed", "Nitesh Patel"])): [
+                {"year": 2026, "week": 6, "winner": "Nitesh Patel", "margin": 5.5, "score_a": 100.0, "score_b": 94.5},
+                {"year": 2026, "week": 12, "winner": "Nael Ahmed", "margin": 22.3, "score_a": 105.5, "score_b": 83.2},
+            ]
+        }
+        h2h_txt = build_completed_matchup_h2h_tidbit("Nael Ahmed", "Nitesh Patel", h2h, 2026, 12)
+        self.assertIn("first met in 2026", h2h_txt)
+        self.assertNotIn("since 2008", h2h_txt)
+
+        # 3. Already-eliminated vs. Newly eliminated this week
+        self.assertIn("ALREADY ELIMINATED", classify_bfl_clinch_status(12, 16, {"playoff_pct": 0.0}, entering_po_pct=0.0))
+        self.assertIn("NEWLY ELIMINATED", classify_bfl_clinch_status(12, 13, {"playoff_pct": 0.0}, entering_po_pct=12.4))
+
+        # 4. Trade controversy chatter extraction moves trade complaints into Act 1 and out of Act 2
+        from datetime import datetime
+        dt0 = datetime(2026, 12, 2, 15, 0)
+        chatter = [
+            {"speaker": "Adam Olen", "text": "This gotta be collusion", "channel_name": "#trash-talk", "dt_ct": dt0},
+            {"speaker": "Saagar Gupta", "text": "Where is the trade commission on this trade", "channel_name": "#trash-talk", "dt_ct": dt0},
+            {"speaker": "Nick Christus", "text": "TLaw is so ass", "channel_name": "#trash-talk", "dt_ct": dt0},
+        ]
+        recent_trades = [{"owner_a": "Abe Thomas", "owner_b": "Daniel Kruszewski", "a_sends": [{"name": "Josh Allen"}], "b_sends": [{"name": "Josh Jacobs"}]}]
+        t_msgs, m_msgs = extract_trade_desk_discord_chatter(chatter, recent_trades)
+        self.assertEqual(len(t_msgs), 2)
+        self.assertEqual(len(m_msgs), 1)
+        self.assertEqual(m_msgs[0]["text"], "TLaw is so ass")
+
+        # 5. Game bumper asset exists & packages cleanly
+        assets = get_packaging_assets()
+        self.assertIn("game_bumper", assets)
+        self.assertTrue(assets["game_bumper"].exists())
+
 
 if __name__ == "__main__":
     unittest.main()

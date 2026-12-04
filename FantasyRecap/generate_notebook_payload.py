@@ -21,6 +21,7 @@ from FantasyRecap.press_conference_manager import (
     get_verified_manager_quotes,
     harvest_detailed_discord_chatter,
     attribute_discord_chatter_to_matchups,
+    extract_trade_desk_discord_chatter,
 )
 from FantasyRecap.playoff_odds_simulator import (
     simulate_league_playoff_odds_from_espn,
@@ -383,7 +384,11 @@ def fetch_league_draft_context(season: int, cookies: dict) -> dict:
         try:
             with open(cache_file, "r") as f:
                 raw_cached = json.load(f)
-                return {int(k): v for k, v in raw_cached.items()}
+                parsed = {int(k): v for k, v in raw_cached.items()}
+                # Auto-refresh older cache files that predate `drafted_by_team_id` provenance tracking
+                sample_v = next(iter(parsed.values()), {}) if parsed else {}
+                if parsed and "drafted_by_team_id" in sample_v:
+                    return parsed
         except Exception:
             pass
 
@@ -428,6 +433,7 @@ def fetch_league_draft_context(season: int, cookies: dict) -> dict:
                 "draft_round": int(rnd or 0),
                 "pos_draft_rank": int(pos_counters[pname]),
                 "pos_name": pname,
+                "drafted_by_team_id": int(pk.get("teamId") or 0),
             }
 
         if out:
@@ -439,22 +445,55 @@ def fetch_league_draft_context(season: int, cookies: dict) -> dict:
     return out
 
 
+def _format_acquisition_provenance(ctx: dict, pos_name: str) -> str:
+    """
+    Returns an explicit, accurate acquisition string so hosts NEVER falsely credit a manager
+    for drafting a player they actually acquired via Trade or Waivers/FA!
+    """
+    acq_type = str(ctx.get('acquisition_type') or '').upper()
+    owner_nm = ctx.get('owner_name') or ''
+    drafter_nm = ctx.get('drafted_by_owner') or ''
+    owner_tid = ctx.get('owner_team_id')
+    drafter_tid = ctx.get('drafted_by_team_id')
+    tr_wk = ctx.get('acquired_via_trade_week')
+    tr_from = ctx.get('acquired_from_owner')
+
+    draft_pick = ctx.get('draft_pick')
+    draft_round = ctx.get('draft_round', '?')
+    pdr = ctx.get('pos_draft_rank')
+    pdr_str = f", {pos_name}{pdr} drafted" if pdr else ""
+    orig_draft = f"BFL Pick #{draft_pick} (Rd {draft_round}{pdr_str})" if draft_pick else ""
+    orig_by = f" by {drafter_nm}" if drafter_nm else ""
+
+    if tr_wk and tr_from:
+        if orig_draft:
+            return f"Acquired via Wk {tr_wk} TRADE from {tr_from} (originally {orig_draft}{orig_by})"
+        return f"Acquired via Wk {tr_wk} TRADE from {tr_from} (originally undrafted)"
+    if acq_type == "TRADE":
+        if orig_draft:
+            return f"Acquired via TRADE (originally {orig_draft}{orig_by})"
+        return "Acquired via TRADE (originally undrafted)"
+    if acq_type == "ADD" or (drafter_tid and owner_tid and int(drafter_tid) != int(owner_tid)):
+        if orig_draft:
+            return f"Waiver/FA Pickup (originally {orig_draft}{orig_by} — NOT drafted by {owner_nm or 'current owner'})"
+        return f"Undrafted Waiver/FA Pickup by {owner_nm}" if owner_nm else "Undrafted Waiver/FA Pickup"
+    if orig_draft:
+        by_lbl = f"Drafted by {owner_nm} at " if owner_nm else "Drafted at "
+        return f"{by_lbl}{orig_draft}"
+    if ctx.get('has_bfl_draft'):
+        return "Undrafted in BFL"
+    return f"ADP {ctx.get('adp', 200.0)}" if float(ctx.get('adp', 200.0)) < 180 else "Undrafted Flyer"
+
+
 def format_player_string(p, player_context):
     """
     Formats a player's Week box-score line WITHOUT post-game ESPN injury tags ([OUT]/[DOUBTFUL])
-    so NotebookLM never mistakes a Monday post-game injury designation for a pre-game inactive starter.
-    Includes the player's actual BFL draft slot & current positional ranking.
+    so hosts never mistake a Monday post-game injury designation for a pre-game inactive starter.
+    Includes exact acquisition provenance (Drafted vs. Trade vs. Waiver/FA) & current positional ranking.
     """
     ctx = player_context.get(p['id'], {'injury': 'ACTIVE', 'outlook': '', 'adp': 200.0, 'season_avg': 0.0, 'tenure': '', 'pos_name': 'FLEX', 'pos_rank': 999})
     pos_name = ctx.get('pos_name', p.get('pos_name', 'FLEX'))
-    if ctx.get('draft_pick'):
-        pdr = ctx.get('pos_draft_rank')
-        pdr_str = f", {pos_name}{pdr} drafted" if pdr else ""
-        draft_str = f"BFL Pick #{ctx['draft_pick']} (Rd {ctx.get('draft_round', '?')}{pdr_str})"
-    elif ctx.get('has_bfl_draft'):
-        draft_str = "Undrafted in BFL"
-    else:
-        draft_str = f"ADP {ctx['adp']}" if ctx['adp'] < 180 else "Undrafted Flyer"
+    draft_str = _format_acquisition_provenance(ctx, pos_name)
     avg_str = f", Avg {ctx['season_avg']} pts/gm" if ctx['season_avg'] > 0 else ""
     tenure_str = f" [{ctx['tenure']}]" if ctx.get('tenure') else ""
     pos_rank = ctx.get('pos_rank', 999)
@@ -526,37 +565,35 @@ def build_player_intelligence_tidbit(p: dict, player_context: dict, roto: dict =
             and (ppg_diff <= -2.5 or (pos_leap <= -10 if pos_draft_rank else pos_rank >= 24))
         )
 
-        if draft_pick:
-            draft_verb = f"Taken at `{draft_lbl}`"
-        elif has_bfl_draft:
-            draft_verb = "Undrafted in the BFL Draft"
-        else:
-            draft_verb = f"Drafted at `{draft_lbl}`"
+        prov_lbl = _format_acquisition_provenance(ctx, pos_name)
+        is_non_draft_acq = prov_lbl.startswith(("Acquired via", "Waiver/FA", "Undrafted Waiver/FA"))
+        draft_verb = f"`{prov_lbl}`"
 
         if is_outperformer:
             leap_clauses = []
             if pos_leap >= 5:
-                leap_clauses.append(f"`+{pos_leap}` {pos_name} spots above where he was drafted")
+                leap_clauses.append(f"`+{pos_leap}` {pos_name} spots above draft slot")
             if ovr_leap >= 20:
                 leap_clauses.append(f"`+{ovr_leap}` overall spots (`Pick #{draft_pick}` ➡️ `#{total_rank} Overall`)")
             leap_str = f" — {', '.join(leap_clauses)}" if leap_clauses else ""
             diff_str = f"`{ppg_diff:+.1f} PPG` over preseason projection" if pre_avg > 0 else ""
             detail_bits = [b for b in [diff_str] if b]
             detail_paren = f" ({', '.join(detail_bits)})" if detail_bits else ""
+            val_tag = "ACQUISITION STEAL / OUTPERFORMER" if is_non_draft_acq else "DRAFT STEAL / OUTPERFORMER"
             parts.append(
-                f"🚀 **Draft Value vs. Reality (DRAFT STEAL / OUTPERFORMER):** {draft_verb}{pre_proj_lbl}, "
+                f"🚀 **Value vs. Reality ({val_tag}):** {draft_verb}{pre_proj_lbl}, "
                 f"{p['name']} is outperforming expectations as **`{pos_name}{pos_rank} Overall` (`#{total_rank} Overall`, `{season_avg} PPG`)**{detail_paren}{leap_str}!"
             )
         elif is_elite_anchor:
             parts.append(
-                f"👑 **Draft Value vs. Reality (ELITE DRAFT ANCHOR):** Drafted at `{draft_lbl}`{pre_proj_lbl}, "
+                f"👑 **Value vs. Reality (ELITE ANCHOR):** {draft_verb}{pre_proj_lbl}, "
                 f"{p['name']} is delivering as **`{pos_name}{pos_rank} Overall` (`#{total_rank} Overall`, `{season_avg} PPG`)**."
             )
         elif is_underperformer:
             diff_str = f" (`{ppg_diff:+.1f} PPG` vs. `{pre_avg} PPG` preseason projection)" if pre_avg > 0 else ""
             pos_drop_str = f" (`{pos_leap}` {pos_name} spots vs. draft slot)" if pos_leap <= -8 else ""
             parts.append(
-                f"📉 **Draft Value vs. Reality (UNDERPERFORMING DRAFT SLOT):** Taken early at `{draft_lbl}`, "
+                f"📉 **Value vs. Reality (UNDERPERFORMING):** {draft_verb}, "
                 f"{p['name']} sits at **`{pos_name}{pos_rank} Overall` (`{season_avg} PPG`)**{diff_str}{pos_drop_str}."
             )
 
@@ -1212,12 +1249,14 @@ def build_completed_matchup_h2h_tidbit(w_owner: str, l_owner: str, h2h_through_w
         else:
             break
 
+    first_yr = min(g['year'] for g in history)
+    since_lbl = f"first met in {first_yr}" if first_yr == current_season else f"since {first_yr}"
     if w_wins > l_wins:
-        series_str = f"{w_std} now leads the all-time series **{w_wins}-{l_wins}** ({total} meetings since 2008)"
+        series_str = f"{w_std} now leads the all-time series **{w_wins}-{l_wins}** ({total} meetings, {since_lbl})"
     elif l_wins > w_wins:
-        series_str = f"{l_std} still leads the all-time series **{l_wins}-{w_wins}** despite {w_std}'s win ({total} meetings since 2008)"
+        series_str = f"{l_std} still leads the all-time series **{l_wins}-{w_wins}** despite {w_std}'s win ({total} meetings, {since_lbl})"
     else:
-        series_str = f"{w_std}'s victory knots their all-time series at **{w_wins}-{l_wins}** ({total} meetings since 2008)"
+        series_str = f"{w_std}'s victory knots their all-time series at **{w_wins}-{l_wins}** ({total} meetings, {since_lbl})"
 
     notes = []
     # Check Super Bowl history
@@ -1719,24 +1758,37 @@ def build_bfl_legacy_stakes_profiles(
 
             hooks = []
 
+            # Detect whether an eliminated team was ALREADY eliminated entering Week `week_num`
+            # (from weekly Playoff Machine trends) so hosts NEVER say "eliminated this week" or "fighting for life"!
+            po_traj_prior = po_series_by_owner.get(own, [])
+            entering_po = None
+            if week_num >= 2 and len(po_traj_prior) >= week_num - 1:
+                entering_po = float(po_traj_prior[week_num - 2])
+            was_already_eliminated = (entering_po is not None and entering_po <= 0.05)
+
             if is_eliminated:
                 # Grounded elimination/Loser's Bracket reality — NEVER hype as an active title threat!
+                elim_prefix = (
+                    f"ALREADY ELIMINATED BEFORE WEEK {week_num} (entered at 0.0% PO odds — DO NOT say 'eliminated this week' or 'fighting for their life'!)"
+                    if was_already_eliminated
+                    else f"NEWLY ELIMINATED IN WEEK {week_num} ({cur_po_pct:.1f}% PO odds)"
+                )
                 if len(ring_yrs) == max_rings - 1:
                     def_lbl = "defending " if (ring_yrs and max(ring_yrs) == season - 1) else ""
                     hooks.append(
-                        f"ELIMINATED from {season} title contention ({cur_po_pct:.1f}% PO odds) — {def_lbl}{len(ring_yrs)}x champ's chase to tie the 4-ring record is on ice until {season + 1}; now in spoiler / Loser's Bracket #1 draft-pick chase"
+                        f"{elim_prefix} — {def_lbl}{len(ring_yrs)}x champ's chase to tie the 4-ring record is on ice until {season + 1}; spoiler / Loser's Bracket draft-priority mode"
                     )
                 elif len(ring_yrs) >= max_rings:
                     hooks.append(
-                        f"ELIMINATED from {season} title contention ({cur_po_pct:.1f}% PO odds) — {len(ring_yrs)}x champ's throne is up for grabs; now playing spoiler & eyeing Loser's Bracket #1 draft-pick choice"
+                        f"{elim_prefix} — {len(ring_yrs)}x champ's throne is up for grabs; spoiler / Loser's Bracket draft-priority mode"
                     )
                 elif yrs_prior >= 2 and len(po_yrs) > 0 and (season - max(po_yrs)) >= 3:
                     hooks.append(
-                        f"ELIMINATED ({cur_po_pct:.1f}% PO odds) — playoff drought since {max(po_yrs)} stretches another year; shifting focus to Loser's Bracket #1 draft-pick choice"
+                        f"{elim_prefix} — playoff drought since {max(po_yrs)} stretches another year; Loser's Bracket draft-priority mode"
                     )
                 else:
                     hooks.append(
-                        f"ELIMINATED ({cur_po_pct:.1f}% PO odds) — spoiler mode & battling for #1 draft-pick choice in the Loser's Bracket"
+                        f"{elim_prefix} — spoiler mode & battling for draft-pick priority in the Loser's Bracket"
                     )
             elif is_longshot:
                 # Honest life-support framing (1%–14.9% odds)
@@ -1969,12 +2021,18 @@ def format_matchup_legacy_block(
     return "**📜 Legacy, Droughts & Obscure History (ANCHOR TO THIS WEEK'S STAKES!):**\n" + "\n".join(lines) + "\n\n"
 
 
-def classify_bfl_clinch_status(week_num: int, seed_idx: int, po_info: dict) -> str:
+def classify_bfl_clinch_status(
+    week_num: int,
+    seed_idx: int,
+    po_info: dict,
+    entering_po_pct: float = None,
+) -> str:
     """
     Determines exact clinch / elimination status for Weeks 11–14:
       - Week 14 (Regular Season Finale): locks #1 Bye, Division Champs (#2-#4), Wild Cards (#5-#7),
         and Loser's Bracket (#8-#16 fighting for 1st choice of next year's draft slot).
-      - Weeks 11–13: uses Monte Carlo 100.0% / 0.0% bounds from `simulate_league_playoff_odds_from_espn`.
+      - Weeks 11–13: uses Monte Carlo 100.0% / 0.0% bounds from `simulate_league_playoff_odds_from_espn`
+        and distinguishes NEWLY eliminated/clinched THIS week vs. ALREADY eliminated/clinched entering the week!
     """
     if week_num >= 14:
         if seed_idx == 1:
@@ -1991,8 +2049,16 @@ def classify_bfl_clinch_status(week_num: int, seed_idx: int, po_info: dict) -> s
     if float(po_info.get("div_title_pct", 0.0)) >= 99.95:
         return "CLINCHED DIVISION & PLAYOFFS"
     if float(po_info.get("playoff_pct", 0.0)) >= 99.95:
+        if entering_po_pct is not None:
+            if float(entering_po_pct) >= 99.95:
+                return "ALREADY CLINCHED PLAYOFF BERTH (entered week at 100%)"
+            return "CLINCHED PLAYOFF BERTH (NEW THIS WEEK!)"
         return "CLINCHED PLAYOFF BERTH"
     if float(po_info.get("playoff_pct", 100.0)) <= 0.05:
+        if entering_po_pct is not None:
+            if float(entering_po_pct) <= 0.05:
+                return "ALREADY ELIMINATED (entered week at 0.0% — NOT newly eliminated this week!) → LOSER'S BRACKET"
+            return "NEWLY ELIMINATED THIS WEEK → LOSER'S BRACKET (NEXT YEAR'S DRAFT PICK CHOICE)"
         return "ELIMINATED → LOSER'S BRACKET (NEXT YEAR'S DRAFT PICK CHOICE)"
     return ""
 
@@ -2275,13 +2341,35 @@ def compute_live_playoff_picture(raw_data: dict, week_num: int, teams: dict, tra
     full_seeding = sorted_champs + sorted_wc
     seed_map = {}
 
+    # Load entering-week playoff odds (Week `week_num - 1`) from hub_data.json trends so we cleanly
+    # distinguish NEWLY eliminated/clinched THIS week vs. ALREADY eliminated/clinched entering the week!
+    entering_po_by_owner = {}
+    if week_num >= 2:
+        try:
+            hub_path = Path(__file__).resolve().parent / "web_hub" / "hub_data.json"
+            if hub_path.exists():
+                with open(hub_path, "r", encoding="utf-8") as hf:
+                    h_obj = json.load(hf)
+                t_ser = ((h_obj.get("analytics") or {}).get("trends") or {}).get("series") or {}
+                for o_nm, s_obj in t_ser.items():
+                    po_arr = s_obj.get("po") or []
+                    if len(po_arr) >= week_num - 1:
+                        entering_po_by_owner[o_nm] = float(po_arr[week_num - 2])
+        except Exception:
+            pass
+
+    weeks_left = max(0, 14 - week_num)
+    seed7_own_pre = full_seeding[6] if len(full_seeding) >= 7 else None
+    seed8_own_pre = full_seeding[7] if len(full_seeding) >= 8 else None
+
     for idx, own in enumerate(full_seeding, 1):
         div_name = records_by_owner[own]['division']
         div_order = sorted_divisions.get(div_name, [])
         div_rank = div_order.index(own) + 1 if own in div_order else 1
         std_own = 'rej hoxha' if own.lower() == 'rej hoxha' else standardize_name(own)
         po_info = playoff_odds.get(std_own, {})
-        clinch_status = classify_bfl_clinch_status(week_num, idx, po_info)
+        ent_po = entering_po_by_owner.get(own)
+        clinch_status = classify_bfl_clinch_status(week_num, idx, po_info, entering_po_pct=ent_po)
         if idx == 1:
             role = f"Seed #1 ({div_name} Leader & First-Round Bye Leader)"
         elif idx <= 4:
@@ -2294,15 +2382,63 @@ def compute_live_playoff_picture(raw_data: dict, week_num: int, teams: dict, tra
             role = f"#{idx} Longshot / Spoiler Territory ({div_rank}{'st' if div_rank==1 else ('nd' if div_rank==2 else ('rd' if div_rank==3 else 'th'))} in {div_name})"
         if clinch_status:
             role = f"{role} [{clinch_status}]"
+
+        # Build concise, concrete "WHY are their playoff odds so high/low?" explanation
+        # (H2H season sweeps, division lead margin, PF tiebreaker edge, Bye eligibility)
+        why_bits = []
+        rec_o = records_by_owner[own]
+        if idx <= 4 and len(div_order) > 1:
+            ru = div_order[1]
+            ru_r = records_by_owner[ru]
+            w_lead = rec_o['wins'] - ru_r['wins']
+            pf_lead = round(rec_o['pf'] - ru_r['pf'], 1)
+            h2h_w = h2h_matrix.get((own, ru), 0)
+            h2h_l = h2h_matrix.get((ru, own), 0)
+            if w_lead >= 1:
+                lead_txt = f"leads {div_name} by {w_lead} game{'s' if w_lead != 1 else ''} over {ru} with {weeks_left} wk{'s' if weeks_left != 1 else ''} left"
+                if h2h_w >= 2 and h2h_l == 0:
+                    lead_txt += f" + holds 2-0 H2H sweep tiebreaker ({ru} must finish {w_lead + 1} games better to pass!)"
+                elif h2h_w > h2h_l:
+                    lead_txt += f" + holds {h2h_w}-{h2h_l} H2H edge"
+                elif pf_lead > 0:
+                    lead_txt += f" + {pf_lead:+.1f} PF cushion"
+                why_bits.append(lead_txt)
+            elif w_lead == 0:
+                tb_txt = f"holds {h2h_w}-{h2h_l} H2H edge" if h2h_w > h2h_l else f"holds {pf_lead:+.1f} PF tiebreaker"
+                why_bits.append(f"tied atop {div_name} with {ru} ({tb_txt})")
+        elif idx >= 5 and div_order and div_order[0] != own:
+            div_ldr = div_order[0]
+            dl_r = records_by_owner[div_ldr]
+            w_back = dl_r['wins'] - rec_o['wins']
+            h2h_l_vs_ldr = h2h_matrix.get((div_ldr, own), 0)
+            h2h_w_vs_ldr = h2h_matrix.get((own, div_ldr), 0)
+            if w_back >= 1 and h2h_l_vs_ldr >= 2 and h2h_w_vs_ldr == 0:
+                why_bits.append(f"trails {div_name} leader {div_ldr} by {w_back}g AND lost 0-2 H2H sweep")
+            if idx <= 7 and seed8_own_pre and seed8_own_pre != own:
+                s8_r = records_by_owner[seed8_own_pre]
+                pf_c = round(rec_o['pf'] - s8_r['pf'], 1)
+                if rec_o['wins'] == s8_r['wins']:
+                    why_bits.append(f"holds Wild Card tiebreaker over #8 {seed8_own_pre} by {pf_c:+.1f} PF")
+            elif idx >= 8 and seed7_own_pre and seed7_own_pre != own and float(po_info.get('playoff_pct', 0.0)) > 0.5:
+                s7_r = records_by_owner[seed7_own_pre]
+                pf_gap = round(rec_o['pf'] - s7_r['pf'], 1)
+                if rec_o['wins'] == s7_r['wins']:
+                    why_bits.append(f"tied in record with #7 {seed7_own_pre} but trails by {abs(pf_gap):.1f} PF in Wild Card tiebreaker")
+                elif s7_r['wins'] - rec_o['wins'] <= 2:
+                    why_bits.append(f"{s7_r['wins'] - rec_o['wins']}g behind #7 {seed7_own_pre} ({pf_gap:+.1f} PF diff)")
+        if po_info and float(po_info.get('bye_pct', 0.0)) < 5.0 and idx > 1:
+            why_bits.append("OUT of #1 Bye race (0%–4% Bye odds — DO NOT mention Bye contention)")
+
         seed_map[own] = {
             'seed': idx,
             'role': role,
             'div_rank': div_rank,
             'div_name': div_name,
             'clinch_status': clinch_status,
+            'entering_po_pct': ent_po,
+            'odds_driver': "; ".join(why_bits),
         }
 
-    weeks_left = max(0, 14 - week_num)
     if week_num >= 15:
         md = f"## 🏆 ACT 3: WEEK {week_num} PLAYOFF BRACKET, CHAMPIONSHIP PATH & LOSER'S BRACKET DRAFT LOTTERY\n"
         md += (
@@ -2324,11 +2460,13 @@ def compute_live_playoff_picture(raw_data: dict, week_num: int, teams: dict, tra
 
     # Clinched & Eliminated Roll Call (especially high-impact in Weeks 11–14!)
     if 11 <= week_num <= 14:
-        clinched_bye = [o for o in full_seeding if seed_map[o]['clinch_status'] == 'CLINCHED #1 SEED & FIRST-ROUND BYE']
-        clinched_div = [o for o in full_seeding if seed_map[o]['clinch_status'] == 'CLINCHED DIVISION & PLAYOFFS']
-        clinched_po = [o for o in full_seeding if seed_map[o]['clinch_status'] == 'CLINCHED PLAYOFF BERTH']
-        eliminated = [o for o in full_seeding if 'ELIMINATED' in seed_map[o]['clinch_status']]
-        if clinched_bye or clinched_div or clinched_po or eliminated:
+        clinched_bye = [o for o in full_seeding if 'FIRST-ROUND BYE' in seed_map[o]['clinch_status']]
+        clinched_div = [o for o in full_seeding if 'CLINCHED DIVISION' in seed_map[o]['clinch_status']]
+        clinched_po = [o for o in full_seeding if 'CLINCHED PLAYOFF BERTH' in seed_map[o]['clinch_status']]
+        newly_eliminated = [o for o in full_seeding if 'NEWLY ELIMINATED' in seed_map[o]['clinch_status']]
+        already_eliminated = [o for o in full_seeding if 'ALREADY ELIMINATED' in seed_map[o]['clinch_status']]
+        other_eliminated = [o for o in full_seeding if 'ELIMINATED' in seed_map[o]['clinch_status'] and o not in newly_eliminated and o not in already_eliminated]
+        if clinched_bye or clinched_div or clinched_po or newly_eliminated or already_eliminated or other_eliminated:
             md += f"### 🏅 CLINCHING & ELIMINATION ROLL CALL (THROUGH WEEK {week_num})\n"
             if clinched_bye:
                 md += f"- 🌟 **Clinched #1 Seed & First-Round Bye:** {', '.join(f'**{o}**' for o in clinched_bye)}\n"
@@ -2336,10 +2474,20 @@ def compute_live_playoff_picture(raw_data: dict, week_num: int, teams: dict, tra
                 md += f"- 👑 **Clinched Division Crown & Playoffs:** {', '.join(f'**{o}**' for o in clinched_div)}\n"
             if clinched_po:
                 md += f"- 🎟️ **Clinched Playoff Berth:** {', '.join(f'**{o}**' for o in clinched_po)}\n"
-            if eliminated:
+            if newly_eliminated:
+                md += (
+                    f"- 🆕 **NEWLY Eliminated THIS Week (dropped to 0.0% → Loser's Bracket):** "
+                    f"{', '.join(f'**{o}** (#{seed_map[o][chr(115)+chr(101)+chr(101)+chr(100)]})' for o in newly_eliminated)}\n"
+                )
+            if already_eliminated:
+                md += (
+                    f"- 💀 **ALREADY Eliminated Entering Week {week_num} (DO NOT say eliminated this week!):** "
+                    f"{', '.join(f'**{o}** (#{seed_map[o][chr(115)+chr(101)+chr(101)+chr(100)]})' for o in already_eliminated)}\n"
+                )
+            if other_eliminated:
                 md += (
                     f"- 🎯 **Eliminated → Headed to Loser's Bracket (Fighting for 1st Choice of Next Year's Draft Pick — Usually #1 Overall!):** "
-                    f"{', '.join(f'**{o}** (#{seed_map[o][chr(115)+chr(101)+chr(101)+chr(100)]})' for o in eliminated)}\n"
+                    f"{', '.join(f'**{o}** (#{seed_map[o][chr(115)+chr(101)+chr(101)+chr(100)]})' for o in other_eliminated)}\n"
                 )
             md += "\n"
 
@@ -2848,6 +2996,10 @@ def generate_payload(season: int, week_num: int):
                         wk_prev_pts = round(s.get('appliedTotal', 0.0), 2)
                 eff_avg = max(season_avg, ros_avg)
                 d_info = bfl_draft_map.get(int(pid), {})
+                drafter_tid = d_info.get('drafted_by_team_id')
+                drafter_own = teams.get(drafter_tid, {}).get('owner', '') if drafter_tid else ''
+                cur_tid = t.get('id')
+                cur_own = teams.get(cur_tid, {}).get('owner', '') if cur_tid else ''
                 player_context[pid] = {
                     'injury': p_data.get('injuryStatus', 'ACTIVE'),
                     'outlook': outlook,
@@ -2857,6 +3009,11 @@ def generate_payload(season: int, week_num: int):
                     'draft_pick': d_info.get('draft_pick'),
                     'draft_round': d_info.get('draft_round'),
                     'pos_draft_rank': d_info.get('pos_draft_rank'),
+                    'drafted_by_team_id': drafter_tid,
+                    'drafted_by_owner': drafter_own,
+                    'owner_team_id': cur_tid,
+                    'owner_name': cur_own,
+                    'acquisition_type': entry.get('acquisitionType', ''),
                     'preseason_proj_avg': preseason_proj_avg,
                     'wk_prev_pts': wk_prev_pts,
                     'season_avg': season_avg,
@@ -2873,6 +3030,23 @@ def generate_payload(season: int, week_num: int):
         raw_data, week_num, season, cookies, teams, entering_trajectories,
         entering_week=week_num, player_context=player_context,
     )
+    # Enrich player_context with exact trade provenance (`acquired_via_trade_week`, `acquired_from_owner`)
+    # so hosts know WHICH owner traded for a player (and in what week) rather than guessing they drafted him!
+    for tr in sorted(trades, key=lambda x: int(x.get('week') or 0)):
+        tr_wk = int(tr.get('week') or 0)
+        if tr_wk > week_num + 1:
+            continue
+        oa, ob = tr.get('owner_a', ''), tr.get('owner_b', '')
+        for p_obj in tr.get('a_sends', []):
+            pid_t = p_obj.get('id')
+            if pid_t in player_context and player_context[pid_t].get('owner_name') == ob:
+                player_context[pid_t]['acquired_via_trade_week'] = tr_wk
+                player_context[pid_t]['acquired_from_owner'] = oa
+        for p_obj in tr.get('b_sends', []):
+            pid_t = p_obj.get('id')
+            if pid_t in player_context and player_context[pid_t].get('owner_name') == oa:
+                player_context[pid_t]['acquired_via_trade_week'] = tr_wk
+                player_context[pid_t]['acquired_from_owner'] = ob
     playoff_odds = (
         simulate_league_playoff_odds_from_espn(
             raw_data,
@@ -2950,7 +3124,7 @@ def generate_payload(season: int, week_num: int):
     payload += "### 📺 OPENING & CONVERSATIONAL FLOW (NO SPOILERS UP FRONT!):\n"
     payload += "- **Clean Broadcast Open (Skip the Hypotheticals):** Open naturally like a real sports radio show—'Welcome to the Week {wk} edition of the Tuesday Morning Hangover, I'm Chris alongside Dave...'—with a quick 2-sentence tease of the week's drama before diving straight in. Skip cliché rhetorical intros ('Imagine scoring...').\n".format(wk=week_num)
     payload += "- **Spoiler-Free Show Order (~20–30 Minutes Total):**\n"
-    payload += f"  1. **Intro & Trades (~1–2 mins):** Quick desk welcome and a brief take on this past week's trades (keep trade chatter to ~60 seconds) without spoiling game results or updated standings.\n"
+    payload += f"  1. **Intro & Trade Desk:** Clean desk welcome and trade coverage scaled to this week's actual activity (brisk 60–90s if 0–1 minor trades; full multi-minute deep dive with Discord reactions/controversy if multiple trades or deadline drama happened!) without spoiling game results or updated standings.\n"
     payload += f"  2. **All 8 Matchups (~16–22 mins):** Cover all 8 matchups organically before zooming out to the league-wide standings.\n"
     payload += f"  3. **Post-Week {week_num} Standings, Playoff Picture & Week {week_num + 1} Preview (~4–6 mins):** Once all 8 results are in, unpack the 4 division races, H2H/PF tiebreakers, 7-team Wild Card cutline, Monte Carlo playoff odds, and next week's matchups.\n\n"
     payload += "- **Keep Every Matchup Organic (Don't Read Off a Checklist!):**\n"
@@ -3041,11 +3215,13 @@ def generate_payload(season: int, week_num: int):
         act3_standings_md += "*Weave these real Monte Carlo percentages into your Act 3 Standings & Playoff Bracket breakdown and your Week " + str(week_num + 1) + " must-win leverage preview:*\n\n"
         sorted_po = sorted(playoff_odds.values(), key=lambda x: (x['playoff_pct'], x['top3_payout_pct'], x['pf']), reverse=True)
         for rank, r in enumerate(sorted_po, 1):
+            why_txt = (seed_map.get(r['owner']) or {}).get('odds_driver', '')
+            why_bit = f" | *Why:* {why_txt}" if why_txt else ""
             act3_standings_md += (
                 f"- **#{rank} {r['owner']} ({r['record']}, {r['division']}):** "
                 f"**{r['playoff_pct']}% Playoff Odds** | {r['div_title_pct']}% Div Title | {r['bye_pct']}% #1 Seed Bye | {r['champ_pct']}% Ring | "
                 f"Week {week_num + 1} vs {r['next_opp']}: Win ➡️ `{r['win_po_pct']}%` / Loss ➡️ `{r['loss_po_pct']}%` (**±{r['leverage_swing']}% Leverage Swing**) | "
-                f"Loser's Bracket #1 Draft Pick Odds: {r['draft_choice_fav_pct']}%\n"
+                f"Loser's Bracket #1 Draft Pick Odds: {r['draft_choice_fav_pct']}%{why_bit}\n"
             )
         act3_standings_md += "\n"
 
@@ -3105,15 +3281,37 @@ def generate_payload(season: int, week_num: int):
     if gauntlet_callouts:
         act3_standings_md += f"- **Hardest Schedules:** {', '.join(gauntlet_callouts)}. Opponents are putting up big totals against them.\n\n"
 
-    # --- ACT 1B: THIS WEEK'S TRANSACTIONS (STRICT 60–90 SECOND CAP BEFORE THE GAMES) ---
+    # Separate trade-desk Discord chatter & controversy BEFORE Act 1 so it fuels the Trade Desk debate
+    # instead of getting buried or duplicated inside Act 2 matchups!
+    trade_desk_chatter, matchup_discord_chatter = (
+        extract_trade_desk_discord_chatter(detailed_chatter, recent_trades)
+        if detailed_chatter
+        else ([], [])
+    )
+
+    # --- ACT 1: THIS WEEK'S TRANSACTIONS (DYNAMICALLY SCALED TO TRADE VOLUME & CONTROVERSY!) ---
     if recent_trades or roster_moves:
-        payload += "## 🔄 ACT 1: THIS WEEK'S TRANSACTIONS (STRICT 60–90 SECOND CAP BEFORE DIVING INTO MATCHUP #1)\n"
-        payload += "*STRICT TIME LIMIT: Spend NO MORE THAN 60–90 seconds total on these transactions right after your cold open! Only trades from the last 7 days (since last Tuesday morning) are listed here. Do NOT spoil any game scores or post-week standings yet—after covering this trade, jump straight into Matchup #1!*\n\n"
+        n_tr = len(recent_trades)
+        if n_tr >= 3 or (n_tr >= 1 and len(trade_desk_chatter) >= 3):
+            payload += f"## 🔄 ACT 1: TRADE DEADLINE FRENZY & LEAGUE CONTROVERSY ({n_tr} TRADES THIS WEEK — GIVE THIS REAL AIRTIME!)\n"
+            payload += (
+                "*BIG TRADE WEEK: Do NOT rush through these trades! Unpack the major deals, explain each manager's real roster/playoff motive using ONLY their entering-Week-"
+                f"{week_num} records (no game score spoilers!), and dive directly into the Discord controversy, collusion/fairness complaints, and Trade Commission debate below!*\n\n"
+            )
+        else:
+            payload += "## 🔄 ACT 1: THIS WEEK'S TRANSACTIONS (TIGHT TRADE DESK BEFORE DIVING INTO MATCHUP #1)\n"
+            payload += "*Keep this crisp and punchy right after your cold open! Only trades from the last 7 days are listed here. Do NOT spoil any game scores or post-week standings yet—then jump straight into Matchup #1!*\n\n"
         if recent_trades:
             for tr in recent_trades:
                 payload += format_in_depth_trade(tr)
+        if trade_desk_chatter:
+            payload += "### 🔥 DISCORD TRADE DESK CONTROVERSY, COMPLAINTS & LEAGUE REACTIONS:\n"
+            payload += "*Real timestamped Discord reactions to this week's trades—quote these directly and debate the fairness/collusion/deadline arguments on air!*\n"
+            for td in trade_desk_chatter[-16:]:
+                payload += format_contextual_discord_entry(td) + "\n"
+            payload += "\n"
         if roster_moves:
-            payload += "### 📋 Minor Free Agent Pickups (10-Second Passing Mention Only):\n"
+            payload += "### 📋 Minor Free Agent Pickups (Quick Passing Mention Only):\n"
             for rm in roster_moves[:4]:
                 payload += f"- {rm}\n"
             payload += "\n"
@@ -3131,7 +3329,7 @@ def generate_payload(season: int, week_num: int):
 
     # Extract per-matchup Live Game Desk swings & map owner quotes with conversation-aware attribution
     per_matchup_live, full_live_desk_md = extract_live_desk_by_matchup(season, week_num, matchups)
-    raw_per_matchup_chatter = attribute_discord_chatter_to_matchups(detailed_chatter, matchups, perfs, recent_trades=recent_trades) if detailed_chatter else {}
+    raw_per_matchup_chatter = attribute_discord_chatter_to_matchups(matchup_discord_chatter, matchups, perfs, recent_trades=recent_trades) if matchup_discord_chatter else {}
     # Deduplicate global/multi-matchup Discord quotes so the exact same joke or manifesto
     # is NEVER repeated across 3–4 separate matchup segments!
     per_matchup_chatter = {}
@@ -3228,10 +3426,12 @@ def generate_payload(season: int, week_num: int):
             w_s = seed_map.get(w['owner'], {})
             l_s = seed_map.get(l['owner'], {})
             if w_po and l_po and week_num <= 14:
+                w_why = f" *(Why: {w_s['odds_driver']})*" if w_s.get('odds_driver') else ""
+                l_why = f" *(Why: {l_s['odds_driver']})*" if l_s.get('odds_driver') else ""
                 payload += (
                     f"**🏆 Playoff Picture Impact:** "
-                    f"**{w['owner']}** moves to **{w_s.get('role', 'Contender')}** (**{w_po['playoff_pct']}% Playoff Odds**, {w_po['div_title_pct']}% {w_team.get('division', '')} Title, {w_po['bye_pct']}% #1 Bye) | "
-                    f"**{l['owner']}** sits at **{l_s.get('role', 'Chaser')}** (**{l_po['playoff_pct']}% Playoff Odds**, {l_po['div_title_pct']}% {l_team.get('division', '')} Title)\n"
+                    f"**{w['owner']}** moves to **{w_s.get('role', 'Contender')}** (**{w_po['playoff_pct']}% Playoff Odds**, {w_po['div_title_pct']}% {w_team.get('division', '')} Title, {w_po['bye_pct']}% #1 Bye){w_why} | "
+                    f"**{l['owner']}** sits at **{l_s.get('role', 'Chaser')}** (**{l_po['playoff_pct']}% Playoff Odds**, {l_po['div_title_pct']}% {l_team.get('division', '')} Title, {l_po['bye_pct']}% #1 Bye){l_why}\n"
                 )
             elif week_num >= 15:
                 payload += (
