@@ -805,7 +805,11 @@ def run_live_desk_tick(season: int, week_num: int, shockwave_threshold: float = 
             # Pre-seed nuclear_alerted for any player already at or above their positional threshold
             c_data['nuclear_alerted'] = [
                 s['name'] for s in (c_data['away_starters'] + c_data['home_starters'])
-                if float(s.get('current_score', 0.0)) >= NUCLEAR_THRESHOLDS.get(s.get('pos_id', 3), 25.0)
+                if is_nuclear_performance(
+                    s.get('pos_id', 3),
+                    float(s.get('current_score', 0.0)),
+                    float(s.get('baseline_proj', s.get('proj', 0.0))),
+                )
             ]
             c_data['injury_alerted'] = []
 
