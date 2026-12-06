@@ -200,6 +200,27 @@ def check_and_run_orchestrator(override_season: int = None, override_week: int =
     save_scheduler_state(season, week, st)
 
     # -------------------------------------------------------------------------
+    # MILESTONE 0: Automated Pre-Flight Synthetic Canary
+    # Runs once per window BEFORE major events (Thu 6 PM CT pre-TNF, Sun 11 AM CT
+    # pre-kickoff, Tue 3:30 AM CT pre-podcast) so expired cookies, depleted Gemini
+    # credits, Akamai 403s, or a dead /ask bot alert privately BEFORE kickoff!
+    # -------------------------------------------------------------------------
+    canary_key = None
+    if now_ct.weekday() == 3 and now_ct.hour == 18:
+        canary_key = "canary_thu_pre_tnf"
+    elif now_ct.weekday() == 6 and now_ct.hour == 11:
+        canary_key = "canary_sun_pre_kickoff"
+    elif now_ct.weekday() == 1 and now_ct.hour == 3 and now_ct.minute >= 30:
+        canary_key = "canary_tue_pre_podcast"
+    if canary_key and not st.get(canary_key):
+        run_py_script(
+            ["bfl_health_check.py", "--alert"],
+            f"Week {week} Automated Pre-Flight Canary ({canary_key})",
+        )
+        st[canary_key] = True
+        save_scheduler_state(season, week, st)
+
+    # -------------------------------------------------------------------------
     # MILESTONE 1: Thursday Pre-TNF Preview & Playoff Odds (Thu >= 10:00 AM CT)
     # -------------------------------------------------------------------------
     if not st.get("thursday_preview_posted"):
@@ -483,16 +504,52 @@ def main():
             # Another instance is already running (e.g., currently polling live NFL games every 60s)
             return
 
+        health_file = STATE_DIR / "scheduler_health.json"
+
+        def _record_health(ok: bool, err_msg: str = ""):
+            h = {"consecutive_failures": 0, "degraded_alerted": False}
+            try:
+                if health_file.exists():
+                    h.update(json.loads(health_file.read_text(encoding="utf-8")))
+            except Exception:
+                pass
+            if ok:
+                if h.get("degraded_alerted"):
+                    notify_ops(
+                        "✅ BFL Auto-Scheduler Recovered",
+                        f"ESPN/scheduler checks are healthy again after {h.get('consecutive_failures', 0)} consecutive failures.",
+                        level="success",
+                        cooldown_sec=0,
+                    )
+                h["consecutive_failures"] = 0
+                h["degraded_alerted"] = False
+                h["last_ok_at"] = datetime.now(CT_TZ).strftime("%Y-%m-%d %H:%M:%S CT")
+            else:
+                h["consecutive_failures"] = int(h.get("consecutive_failures", 0)) + 1
+                h["last_error"] = err_msg[:300]
+                h["last_error_at"] = datetime.now(CT_TZ).strftime("%Y-%m-%d %H:%M:%S CT")
+                if h["consecutive_failures"] >= 3:
+                    notify_ops(
+                        f"🚨 BFL Auto-Scheduler Degraded ({h['consecutive_failures']} consecutive failures)",
+                        f"Orchestrator has failed {h['consecutive_failures']} times in a row.\nLatest error: `{err_msg[:300]}`",
+                        level="error",
+                        cooldown_sec=7200,
+                    )
+                    h["degraded_alerted"] = True
+            try:
+                health_file.write_text(json.dumps(h, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+
         try:
             check_and_run_orchestrator(args.season, args.week)
+            _record_health(True)
         except ESPNClientError as exc:
             print(f"⚠️ Transient ESPN API error in orchestrator: {exc}")
-            notify_ops(
-                "⚠️ BFL Auto-Scheduler ESPN API Error",
-                f"Orchestrator run skipped due to ESPN API error: `{exc}`",
-                level="warning",
-            )
+            _record_health(False, str(exc))
         except Exception as exc:
+            _record_health(False, str(exc))
+            raise
             tb = traceback.format_exc()[-1500:]
             print(f"❌ Unhandled error in BFL Auto-Scheduler: {exc}\n{tb}")
             notify_ops(

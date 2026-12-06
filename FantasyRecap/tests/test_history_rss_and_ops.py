@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -518,7 +519,7 @@ class TestProcessLockAndRSSBuilder(unittest.TestCase):
         with patch.dict(os.environ, {"GEMINI_PAID_TIER": "1", "GEMINI_PODCAST_SCRIPT_MODELS": ""}, clear=False):
             m_paid = _resolve_podcast_script_models()
             self.assertIsNotNone(m_paid)
-            self.assertEqual(m_paid[0], "gemini-2.5-pro")
+            self.assertEqual(m_paid[0], "gemini-3.1-pro-preview")
         with patch.dict(os.environ, {"GEMINI_PAID_TIER": "", "GEMINI_PODCAST_SCRIPT_MODELS": ""}, clear=False):
             self.assertIsNone(_resolve_podcast_script_models())
 
@@ -662,6 +663,48 @@ class TestProcessLockAndRSSBuilder(unittest.TestCase):
         assets = get_packaging_assets()
         self.assertIn("game_bumper", assets)
         self.assertTrue(assets["game_bumper"].exists())
+
+    def test_live_desk_cold_start_preseed_and_ops_cooldown(self):
+        from unittest.mock import patch
+        from FantasyRecap.core.ops import _ops_cooldown_allows
+        from FantasyRecap import live_game_desk_daemon as lgd
+
+        # 1. Verify cold-start first tick of run_live_desk_tick (no prior state file!) handles tuple NUCLEAR_THRESHOLDS cleanly
+        fake_raw = {
+            "teams": [
+                {
+                    "id": 1, "abbrev": "A", "name": "Team A", "owners": ["u1"],
+                    "roster": {"entries": [{"lineupSlotId": 2, "playerPoolEntry": {"player": {"id": 100, "fullName": "Star RB", "defaultPositionId": 2, "proTeamId": 1, "injuryStatus": "ACTIVE", "stats": [{"statSourceId": 0, "scoringPeriodId": 13, "seasonId": 2026, "appliedTotal": 32.5}, {"statSourceId": 1, "scoringPeriodId": 13, "seasonId": 2026, "appliedTotal": 16.0}]}}}]},
+                },
+                {
+                    "id": 2, "abbrev": "B", "name": "Team B", "owners": ["u2"],
+                    "roster": {"entries": []},
+                },
+            ],
+            "members": [{"id": "u1", "firstName": "Alex", "lastName": "Kite"}, {"id": "u2", "firstName": "Nick", "lastName": "Christus"}],
+            "schedule": [
+                {"id": 99, "matchupPeriodId": 13, "away": {"teamId": 1, "totalPoints": 32.5, "rosterForCurrentScoringPeriod": {"entries": [{"lineupSlotId": 2, "playerPoolEntry": {"appliedStatTotal": 32.5, "player": {"id": 100, "fullName": "Star RB", "defaultPositionId": 2, "proTeamId": 1, "injuryStatus": "ACTIVE", "stats": [{"statSourceId": 0, "scoringPeriodId": 13, "seasonId": 2026, "appliedTotal": 32.5}, {"statSourceId": 1, "scoringPeriodId": 13, "seasonId": 2026, "appliedTotal": 16.0}]}}}]}}, "home": {"teamId": 2, "totalPoints": 0.0, "rosterForCurrentScoringPeriod": {"entries": []}}},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tmp_state = Path(td)
+            with (
+                patch.object(lgd, "STATE_DIR", tmp_state),
+                patch.object(lgd, "fetch_espn_week_data", return_value=fake_raw),
+                patch.object(lgd, "fetch_nfl_scoreboard", return_value={"events": []}),
+                patch.object(lgd, "fetch_pro_team_schedules", return_value={}),
+                patch.object(lgd, "post_live_desk_embed", return_value=None),
+            ):
+                n = lgd.run_live_desk_tick(2026, 13)
+                self.assertEqual(n, 1)
+                saved = json.loads((tmp_state / "state_2026_week_13.json").read_text(encoding="utf-8"))
+                self.assertIn("Star RB", saved["99"]["nuclear_alerted"])
+
+            # 2. Verify ops alert cooldown allows first alert, blocks immediate duplicate, allows cooldown_sec=0
+            cd_file = tmp_state / "cd.json"
+            self.assertTrue(_ops_cooldown_allows("ESPN 403", 3600, cd_file))
+            self.assertFalse(_ops_cooldown_allows("ESPN 403", 3600, cd_file))
+            self.assertTrue(_ops_cooldown_allows("ESPN 403", 0, cd_file))
 
 
 if __name__ == "__main__":

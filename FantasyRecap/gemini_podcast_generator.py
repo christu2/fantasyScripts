@@ -278,8 +278,8 @@ def _resolve_podcast_script_models() -> Optional[List[str]]:
     Returns preferred scriptwriter models for `gemini_podcast_generator.py`:
       - Explicit `GEMINI_PODCAST_SCRIPT_MODELS` env var takes priority.
       - When `GEMINI_PAID_TIER=1` is enabled (Google AI Studio Pay-as-you-go billing linked),
-        promotes flagship Pro & Flash narrative writers (`gemini-2.5-pro`, `gemini-3.8-flash`,
-        `gemini-2.5-flash`) over `flash-lite` for dramatically richer legacy & emotional storytelling!
+        promotes flagship Pro & Flash narrative writers (`gemini-3.1-pro-preview`, `gemini-3.8-flash`,
+        `gemini-3.5-flash`) over `flash-lite` for dramatically richer legacy & emotional storytelling!
       - Otherwise returns `None` to use the standard free-tier fallback chain.
     """
     explicit = os.getenv("GEMINI_PODCAST_SCRIPT_MODELS", "").strip()
@@ -287,9 +287,9 @@ def _resolve_podcast_script_models() -> Optional[List[str]]:
         return [m.strip() for m in explicit.split(",") if m.strip()]
     if os.getenv("GEMINI_PAID_TIER", "").strip().lower() in ("1", "true", "yes"):
         return [
-            "gemini-2.5-pro",
+            "gemini-3.1-pro-preview",
             "gemini-3.8-flash",
-            "gemini-2.5-flash",
+            "gemini-3.5-flash",
             "gemini-3.5-flash-lite",
         ]
     return None

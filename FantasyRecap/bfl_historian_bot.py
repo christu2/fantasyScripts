@@ -551,6 +551,15 @@ def install_launchd() -> None:
     </array>
     <key>WorkingDirectory</key>
     <string>{PROJECT_ROOT}</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/opt/miniconda3/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>LowPriorityIO</key>
+    <false/>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -666,13 +675,32 @@ def run_discord_bot() -> None:
             return
         _user_last_ask[interaction.user.id] = now
 
-        await interaction.response.defer(thinking=True)
+        deferred = False
+        try:
+            await interaction.response.defer(thinking=True)
+            deferred = True
+        except discord.NotFound:
+            # Discord's 3-second ack window expired (e.g., transient gateway hiccup).
+            # Still answer the question and post directly into the channel so the user is never left hanging!
+            log.warning("/ask interaction expired before defer (10062) for '%s'; falling back to channel reply.", question)
+
+        async def _send_reply(*, content: Optional[str] = None, embed: Optional[discord.Embed] = None):
+            if deferred:
+                try:
+                    await interaction.followup.send(content=content, embed=embed)
+                    return
+                except Exception:
+                    pass
+            if interaction.channel is not None:
+                prefix = f"{interaction.user.mention} " if interaction.user else ""
+                await interaction.channel.send(content=(f"{prefix}{content}" if content else prefix or None), embed=embed)
+
         try:
             embed = await _execute_ask(question, show_sql=show_sql, requester=str(interaction.user))
-            await interaction.followup.send(embed=embed)
+            await _send_reply(embed=embed)
         except asyncio.TimeoutError:
             log.error("/ask timed out after 50s for '%s'", question)
-            await interaction.followup.send("⏱️ The Historian timed out waiting on Gemini—please try asking again!")
+            await _send_reply(content="⏱️ The Historian timed out waiting on Gemini—please try asking again!")
         except Exception as exc:
             log.error("/ask failed for '%s': %s", question, exc)
             notify_ops("⚠️ BFL Historian /ask Error", f"Question: `{question}`\nError: `{exc}`", level="warning")
@@ -683,7 +711,7 @@ def run_discord_bot() -> None:
                 friendly = "⚠️ The Historian hit its Gemini API rate limit for the moment—please try again in a minute!"
             else:
                 friendly = "❌ Sorry, the Historian hit an unexpected snag answering that—try rephrasing or ask again shortly."
-            await interaction.followup.send(friendly)
+            await _send_reply(content=friendly)
 
     @bot.tree.command(name="bflstats", description="Show BFL Historical Warehouse database coverage & sync status")
     async def bflstats_slash(interaction: discord.Interaction):
