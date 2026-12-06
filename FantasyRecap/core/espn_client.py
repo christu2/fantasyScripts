@@ -155,7 +155,24 @@ def fetch_nfl_scoreboard(
     season_type: int = 2,
     timeout: float = 10.0,
 ) -> dict:
-    """Fetches ESPN's public NFL Scoreboard API (HTTPS)."""
+    """
+    Fetches ESPN's public NFL Scoreboard JSON (HTTPS).
+    Uses `cdn.espn.com/core/nfl/scoreboard?xhr=1` (`content.sbData`, identical schema)
+    first because `site.api.espn.com` intermittently blocks non-browser clients with
+    Akamai HTTP 403, and falls back seamlessly to `site.api.espn.com` if needed.
+    """
+    cdn_url = "https://cdn.espn.com/core/nfl/scoreboard"
+    cdn_params: dict = {"xhr": 1}
+    if season and week:
+        cdn_params.update({"year": season, "seasontype": season_type, "week": week})
+    try:
+        raw_cdn = fetch_json(cdn_url, params=cdn_params, timeout=timeout)
+        sb_data = (raw_cdn.get("content") or {}).get("sbData")
+        if isinstance(sb_data, dict) and sb_data.get("events") is not None:
+            return sb_data
+    except ESPNClientError:
+        pass
+
     url = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard"
     params = {}
     if season and week:
