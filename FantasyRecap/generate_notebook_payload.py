@@ -1054,7 +1054,7 @@ def fetch_league_trades(
                     name = p.get('fullName', f"Player {pid}")
                     injury = p.get('injuryStatus', 'ACTIVE')
                     rosters[tid][pid] = name
-                    player_info[pid] = {'name': name, 'pos': pos_name, 'injury': injury}
+                    player_info[pid] = {'id': pid, 'name': name, 'pos': pos_name, 'injury': injury}
             return rosters, player_info
 
         discovered_trades = []
@@ -1430,6 +1430,10 @@ def extract_live_desk_by_matchup(season: int, week_num: int, matchups: list) -> 
                         continue
                     ev = json.loads(line)
                     if ev.get("status") == "FIRED" and ev.get("event_type") in ["SHOCKWAVE", "LEAD_CHANGE"]:
+                        cat = ev.get("catalyst", "")
+                        # Filter out legacy false D/ST +10.0 kickoff bonus alerts so the podcast never hypes kickoff points
+                        if "D/ST" in cat and "+10.0 pts" in cat and "now at `10.0`" in cat:
+                            continue
                         ts_raw = ev.get("timestamp", "")
                         ts_label = ts_raw
                         try:
@@ -1552,6 +1556,7 @@ def build_bfl_legacy_stakes_profiles(
     db_path: Path = None,
     hub_data_path: Path = None,
     current_season_stats: dict = None,
+    entering_playoff_odds: dict = None,
 ) -> tuple:
     """
     Mines the 18-year BFL SQLite database (`live_state/bfl_history.db`), `BFL_CHAMPIONSHIPS`,
@@ -1759,11 +1764,16 @@ def build_bfl_legacy_stakes_profiles(
             hooks = []
 
             # Detect whether an eliminated team was ALREADY eliminated entering Week `week_num`
-            # (from weekly Playoff Machine trends) so hosts NEVER say "eliminated this week" or "fighting for life"!
-            po_traj_prior = po_series_by_owner.get(own, [])
+            # Prefer live entering-week simulation (`entering_playoff_odds`); fall back to hub trends only if absent.
             entering_po = None
-            if week_num >= 2 and len(po_traj_prior) >= week_num - 1:
-                entering_po = float(po_traj_prior[week_num - 2])
+            if entering_playoff_odds:
+                ent_obj = entering_playoff_odds.get(std_own) or entering_playoff_odds.get(own)
+                if isinstance(ent_obj, dict) and "playoff_pct" in ent_obj:
+                    entering_po = float(ent_obj["playoff_pct"])
+            if entering_po is None:
+                po_traj_prior = po_series_by_owner.get(own, [])
+                if week_num >= 2 and len(po_traj_prior) >= week_num - 1:
+                    entering_po = float(po_traj_prior[week_num - 2])
             was_already_eliminated = (entering_po is not None and entering_po <= 0.05)
 
             if is_eliminated:
@@ -2231,7 +2241,14 @@ def build_bfl_playoff_bracket_summary(
     return "\n".join(lines) + "\n\n"
 
 
-def compute_live_playoff_picture(raw_data: dict, week_num: int, teams: dict, trajectories: dict, playoff_odds: dict) -> tuple:
+def compute_live_playoff_picture(
+    raw_data: dict,
+    week_num: int,
+    teams: dict,
+    trajectories: dict,
+    playoff_odds: dict,
+    entering_playoff_odds: dict = None,
+) -> tuple:
     """
     Computes the live 7-team BFL Playoff Bracket (Seeds #1–#4 Division Leaders,
     Seeds #5–#7 Wild Card Cutline, and #8–#16 Bubble/Chasers) using official BFL
@@ -2341,10 +2358,13 @@ def compute_live_playoff_picture(raw_data: dict, week_num: int, teams: dict, tra
     full_seeding = sorted_champs + sorted_wc
     seed_map = {}
 
-    # Load entering-week playoff odds (Week `week_num - 1`) from hub_data.json trends so we cleanly
-    # distinguish NEWLY eliminated/clinched THIS week vs. ALREADY eliminated/clinched entering the week!
+    # Prefer exact entering-week simulation (`entering_playoff_odds`); fall back to hub_data.json trends only if absent
     entering_po_by_owner = {}
-    if week_num >= 2:
+    if entering_playoff_odds:
+        for o_nm, ent_obj in entering_playoff_odds.items():
+            if isinstance(ent_obj, dict) and "playoff_pct" in ent_obj:
+                entering_po_by_owner[o_nm] = float(ent_obj["playoff_pct"])
+    elif week_num >= 2:
         try:
             hub_path = Path(__file__).resolve().parent / "web_hub" / "hub_data.json"
             if hub_path.exists():
@@ -2368,7 +2388,9 @@ def compute_live_playoff_picture(raw_data: dict, week_num: int, teams: dict, tra
         div_rank = div_order.index(own) + 1 if own in div_order else 1
         std_own = 'rej hoxha' if own.lower() == 'rej hoxha' else standardize_name(own)
         po_info = playoff_odds.get(std_own, {})
-        ent_po = entering_po_by_owner.get(own)
+        ent_po = entering_po_by_owner.get(std_own)
+        if ent_po is None:
+            ent_po = entering_po_by_owner.get(own)
         clinch_status = classify_bfl_clinch_status(week_num, idx, po_info, entering_po_pct=ent_po)
         if idx == 1:
             role = f"Seed #1 ({div_name} Leader & First-Round Bye Leader)"
@@ -3031,22 +3053,47 @@ def generate_payload(season: int, week_num: int):
         entering_week=week_num, player_context=player_context,
     )
     # Enrich player_context with exact trade provenance (`acquired_via_trade_week`, `acquired_from_owner`)
-    # so hosts know WHICH owner traded for a player (and in what week) rather than guessing they drafted him!
+    # Match by BOTH player ID AND normalized player name (since cached `trade_history_{season}.json`
+    # may store only `name`/`pos`/`injury` without `id`) so traded players are NEVER mislabeled as Waiver/FA!
+    pids_by_norm_name = {}
+    for _pid_k, _p_ctx in player_context.items():
+        _nm_k = str(_p_ctx.get('name') or '').strip().lower()
+        if _nm_k:
+            pids_by_norm_name.setdefault(_nm_k, []).append(_pid_k)
+
+    def _resolve_trade_pids(p_obj: dict) -> list:
+        pid_direct = p_obj.get('id')
+        if pid_direct in player_context:
+            return [pid_direct]
+        nm_key = str(p_obj.get('name') or '').strip().lower()
+        return pids_by_norm_name.get(nm_key, [])
+
     for tr in sorted(trades, key=lambda x: int(x.get('week') or 0)):
         tr_wk = int(tr.get('week') or 0)
         if tr_wk > week_num + 1:
             continue
         oa, ob = tr.get('owner_a', ''), tr.get('owner_b', '')
         for p_obj in tr.get('a_sends', []):
-            pid_t = p_obj.get('id')
-            if pid_t in player_context and player_context[pid_t].get('owner_name') == ob:
-                player_context[pid_t]['acquired_via_trade_week'] = tr_wk
-                player_context[pid_t]['acquired_from_owner'] = oa
+            for pid_t in _resolve_trade_pids(p_obj):
+                if player_context[pid_t].get('owner_name') == ob:
+                    player_context[pid_t]['acquired_via_trade_week'] = tr_wk
+                    player_context[pid_t]['acquired_from_owner'] = oa
         for p_obj in tr.get('b_sends', []):
-            pid_t = p_obj.get('id')
-            if pid_t in player_context and player_context[pid_t].get('owner_name') == oa:
-                player_context[pid_t]['acquired_via_trade_week'] = tr_wk
-                player_context[pid_t]['acquired_from_owner'] = ob
+            for pid_t in _resolve_trade_pids(p_obj):
+                if player_context[pid_t].get('owner_name') == oa:
+                    player_context[pid_t]['acquired_via_trade_week'] = tr_wk
+                    player_context[pid_t]['acquired_from_owner'] = ob
+    entering_playoff_odds = (
+        simulate_league_playoff_odds_from_espn(
+            raw_data,
+            week_num - 1,
+            n_sims=4000,
+            use_optimal_weekly_lineups=False,
+            season=season,
+        )
+        if 2 <= week_num <= 14
+        else {}
+    )
     playoff_odds = (
         simulate_league_playoff_odds_from_espn(
             raw_data,
@@ -3178,7 +3225,9 @@ def generate_payload(season: int, week_num: int):
     # Pre-build Act 3 Standings, Playoff Bracket, Monte Carlo Odds, Momentum & Scoring Summary
     # so seed_map is available inside each matchup while the full Standings & Playoff Bracket
     # sections are placed AFTER all 8 matchups in Act 3 (preventing any pre-matchup spoilers!).
-    seed_map, live_playoff_md = compute_live_playoff_picture(raw_data, week_num, teams, trajectories, playoff_odds)
+    seed_map, live_playoff_md = compute_live_playoff_picture(
+        raw_data, week_num, teams, trajectories, playoff_odds, entering_playoff_odds=entering_playoff_odds
+    )
     # Build live division ranks & current-season pace stats for obscure 18-year tidbits
     _div_groups: dict = {}
     for _tid, _t in teams.items():
@@ -3198,7 +3247,12 @@ def generate_payload(season: int, week_num: int):
                 "seed": (seed_map.get(_own_d) or {}).get("seed", 99),
             }
     owner_legacy, playoff_h2h, act3_legacy_md = build_bfl_legacy_stakes_profiles(
-        season, week_num, playoff_odds, seed_map, current_season_stats=current_season_stats
+        season,
+        week_num,
+        playoff_odds,
+        seed_map,
+        current_season_stats=current_season_stats,
+        entering_playoff_odds=entering_playoff_odds,
     )
     playoff_bracket_md = build_bfl_playoff_bracket_summary(raw_data, week_num, teams, seed_map, matchups)
 
@@ -3302,6 +3356,18 @@ def generate_payload(season: int, week_num: int):
             payload += "## 🔄 ACT 1: THIS WEEK'S TRANSACTIONS (TIGHT TRADE DESK BEFORE DIVING INTO MATCHUP #1)\n"
             payload += "*Keep this crisp and punchy right after your cold open! Only trades from the last 7 days are listed here. Do NOT spoil any game scores or post-week standings yet—then jump straight into Matchup #1!*\n\n"
         if recent_trades:
+            # Explicit per-owner trade tally so hosts NEVER miscount how many trades a manager made!
+            _tr_counts: dict = {}
+            for _t in recent_trades:
+                for _o in (_t.get('owner_a'), _t.get('owner_b')):
+                    if _o:
+                        _tr_counts[_o] = _tr_counts.get(_o, 0) + 1
+            if _tr_counts:
+                _tally_str = ", ".join(
+                    f"**{o}** ({c} trade{'s' if c != 1 else ''})"
+                    for o, c in sorted(_tr_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+                )
+                payload += f"**📊 Exact Trade Tally This Week ({len(recent_trades)} total):** {_tally_str}\n\n"
             for tr in recent_trades:
                 payload += format_in_depth_trade(tr)
         if trade_desk_chatter:

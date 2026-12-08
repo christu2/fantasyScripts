@@ -476,6 +476,22 @@ def attribute_discord_chatter_to_matchups(detailed_chatter: list, matchups: list
     enriched = detailed_chatter
     for d in enriched:
         text_low = d['text'].lower()
+        # Filter out bot / feature / commissioner-desk meta-feedback (e.g. "turn off alerts")
+        # so it is NEVER misattributed as a manager trash-talking their weekly opponent!
+        if any(
+            meta_kw in text_low
+            for meta_kw in (
+                "turn off alerts", "stop alerts", "disable alerts", "mute alerts",
+                "live game desk", "live desk", "slash command", "/ask", "the bot",
+            )
+        ):
+            d['matched_players'] = []
+            d['direct_pairs'] = []
+            d['direct_reasons'] = {}
+            d['target_pairs'] = []
+            d['attribution_notes'] = {}
+            d['_is_meta_feedback'] = True
+            continue
         padded_low = f" {re.sub(r'[^a-z0-9\s]', ' ', text_low)} "
         speaker = d['speaker']
 
@@ -575,6 +591,8 @@ def attribute_discord_chatter_to_matchups(detailed_chatter: list, matchups: list
     # Second pass: group messages by channel into Conversation Clusters (gap <= 5 minutes)
     clusters = []
     for d in enriched:
+        if d.get('_is_meta_feedback'):
+            continue
         if (
             clusters
             and clusters[-1][-1]['channel_name'] == d['channel_name']
@@ -681,9 +699,15 @@ def extract_trade_desk_discord_chatter(detailed_chatter: list, recent_trades: li
         if any(pn in txt for pn in traded_players) and any(w in txt for w in ("deal", "swap", "robbery", "robbed", "steal", "fair", "unfair", "give", "gave", "sent", "got")):
             direct_idx.add(idx)
 
-    # Second pass: include tight conversation follow-ups in the same channel (<= 3 min after a flagged trade msg)
-    # when replying to a trade message or continuing the trade-commission thread
+    # Second pass: include tight conversation follow-ups / lead-ins in the same channel
+    # (within 10 min of a flagged trade/commission message) when replying to a trade message,
+    # sending a trade offer ("I sent you"), or tagging the Commissioner ("We need a word").
     selected_idx = set(direct_idx)
+    thread_cues = (
+        "that", "bar", "rule", "vote", "league", "person", "other one", "not",
+        "accusing", "clear", "agree", "disagree", "bs", "wild", "crazy",
+        "sent you", "i sent", "offer", "we need a word", "messenger", "deal", "block",
+    )
     for idx, d in enumerate(detailed_chatter):
         if idx in selected_idx:
             continue
@@ -694,20 +718,21 @@ def extract_trade_desk_discord_chatter(detailed_chatter: list, recent_trades: li
         dt_cur = d.get("dt_ct")
         if not dt_cur:
             continue
-        for prev_i in range(max(0, idx - 2), idx):
-            if prev_i in direct_idx:
-                prev_d = detailed_chatter[prev_i]
-                dt_prev = prev_d.get("dt_ct")
+        txt_l = (d.get("text") or "").lower()
+        if not any(w in txt_l for w in thread_cues):
+            continue
+        for nb_i in range(max(0, idx - 4), min(len(detailed_chatter), idx + 3)):
+            if nb_i in direct_idx and nb_i != idx:
+                nb_d = detailed_chatter[nb_i]
+                dt_nb = nb_d.get("dt_ct")
                 if (
-                    prev_d.get("channel_name") == d.get("channel_name")
-                    and dt_prev
-                    and 0 <= (dt_cur - dt_prev).total_seconds() <= 180
+                    nb_d.get("channel_name") == d.get("channel_name")
+                    and dt_nb
+                    and abs((dt_cur - dt_nb).total_seconds()) <= 600
                     and not d.get("bot_context")
                 ):
-                    txt_l = (d.get("text") or "").lower()
-                    if any(w in txt_l for w in ("that", "bar", "rule", "vote", "league", "person", "other one", "not", "accusing", "clear", "agree", "disagree", "bs", "wild", "crazy")):
-                        selected_idx.add(idx)
-                        break
+                    selected_idx.add(idx)
+                    break
 
     trade_msgs = [d for i, d in enumerate(detailed_chatter) if i in selected_idx]
     remaining_msgs = [d for i, d in enumerate(detailed_chatter) if i not in selected_idx]

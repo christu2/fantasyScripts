@@ -829,6 +829,60 @@ class TestProcessLockAndRSSBuilder(unittest.TestCase):
                     lgd.run_live_desk_tick(2026, 13)
                 self.assertEqual(len(posted), 1)
 
+    def test_podcast_pre_tts_audit_gate_disjoint_act1_and_discord_meta_filter(self):
+        from FantasyRecap.gemini_podcast_generator import (
+            _split_act1_for_two_parts,
+            audit_podcast_segments,
+        )
+        from FantasyRecap.press_conference_manager import attribute_discord_chatter_to_matchups
+
+        # 1. Disjoint Act 1 split puts deals 1-2 in Part 1 (NO controversy) and deals 3-4 + controversy in Part 2
+        sample_act1 = (
+            "## 🔄 ACT 1: TRADE DEADLINE FRENZY\n"
+            "**📊 Exact Trade Tally:** Samran (3)\n\n"
+            "#### 🔄 Trade (Week 13): A <---> B\n- **A acquired:** Player One (WR) (from B)\n\n"
+            "#### 🔄 Trade (Week 13): C <---> D\n- **C acquired:** Player Two (RB) (from D)\n\n"
+            "#### 🔄 Trade (Week 13): E <---> F\n- **E acquired:** Kenneth Walker III (RB) (from F)\n\n"
+            "#### 🔄 Trade (Week 13): G <---> H\n- **G acquired:** Josh Allen (QB) (from H)\n\n"
+            "### 🔥 DISCORD TRADE DESK CONTROVERSY:\n- ChatGPT roast goes here\n"
+        )
+        p1, p2 = _split_act1_for_two_parts(sample_act1)
+        self.assertEqual(p1.count("#### 🔄 Trade"), 2)
+        self.assertEqual(p2.count("#### 🔄 Trade"), 2)
+        self.assertNotIn("DISCORD TRADE DESK", p1)
+        self.assertIn("DISCORD TRADE DESK", p2)
+
+        # 2. Pre-TTS audit gate catches Trade-vs-Waiver contradiction, Veteran-called-Rookie, Act 1 dupe, and truncated outro
+        sample_payload = (
+            sample_act1
+            + "\n## 🏟️ ACT 2\n"
+            + "- Caleb Williams (CHI) [3rd-Year Player (Drafted 2024)] [QB15 Overall]\n"
+        )
+        shared_phrase = "charitable donation disguised as roster management and self checkout machine"
+        bad_segs = [
+            ("seg01a_intro_trades_pt1", f"Chris: {shared_phrase} for sure.\nDave: Truly {shared_phrase}."),
+            ("seg01b_intro_trades_pt2", f"Chris: {shared_phrase} again.\nDave: Yes {shared_phrase}."),
+            ("seg03_matchup_01", "Chris: Remember Shawn cut bait on Kenneth Walker and Samran scooped him off waivers.\nDave: And Caleb Williams is a rookie quarterback playing in the rain."),
+            ("seg12_week_preview_outro", "Chris: Short truncated segment.\nDave: Cut off mid-thought."),
+        ]
+        issues = audit_podcast_segments(bad_segs, sample_payload)
+        self.assertIn("seg01b_intro_trades_pt2", issues)
+        self.assertIn("seg03_matchup_01", issues)
+        self.assertTrue(any("TRADE vs WAIVER" in e for e in issues["seg03_matchup_01"]))
+        self.assertTrue(any("PLAYER TENURE" in e for e in issues["seg03_matchup_01"]))
+        self.assertIn("seg12_week_preview_outro", issues)
+        self.assertTrue(any("TRUNCATED OUTRO" in e for e in issues["seg12_week_preview_outro"]))
+
+        # 3. Bot/feature meta-feedback ("turn off alerts") is NEVER attributed to a manager's matchup
+        meta_msgs = [{
+            "id": "m1", "speaker": "Saagar Gupta", "author": "Saagar Gupta",
+            "text": "Can we turn off alerts for teams that aren't in the playoff hunt",
+            "channel_name": "#trash-talk", "mentioned_owners": [], "reply_to_owner": None,
+        }]
+        matchups_stub = [{"winner": {"id": 1, "owner": "Saagar Gupta"}, "loser": {"id": 2, "owner": "Blake Whitehouse"}}]
+        attr = attribute_discord_chatter_to_matchups(meta_msgs, matchups_stub, {})
+        self.assertEqual(sum(len(v) for v in attr.values()), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

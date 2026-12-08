@@ -273,6 +273,154 @@ def extract_scoreboard_sections(payload_md: str) -> dict:
     }
 
 
+def _split_act1_for_two_parts(act1_text: str) -> Tuple[str, str]:
+    """
+    Physically partitions a big Trade Deadline Act 1 block into TWO strictly disjoint sources:
+      - `part1_source`: Header + trade tally + FIRST HALF of `#### 🔄 Trade` blocks (NO Discord controversy!)
+      - `part2_source`: Header + trade tally + SECOND HALF of `#### 🔄 Trade` blocks + Discord controversy + FA notes
+    Making the two prompts physically disjoint prevents Part 1 and Part 2 from ever repeating the same trades
+    or reading the same Discord quotes twice!
+    """
+    controversy_split = re.split(r"(?=### 🔥 DISCORD TRADE DESK|### 📋 Minor Free Agent)", act1_text, maxsplit=1)
+    trades_region = controversy_split[0]
+    tail_region = controversy_split[1] if len(controversy_split) > 1 else ""
+
+    trade_blocks = re.split(r"(?=#### 🔄 Trade)", trades_region)
+    header_blk = trade_blocks[0].strip()
+    deals = [b.strip() for b in trade_blocks[1:] if b.strip()]
+    if len(deals) <= 1:
+        return act1_text[:8000], (header_blk + "\n\n" + tail_region).strip()[:8000]
+
+    mid = len(deals) // 2
+    p1_src = "\n\n".join([header_blk] + deals[:mid]).strip()[:9000]
+    p2_parts = [header_blk] + deals[mid:]
+    if tail_region.strip():
+        p2_parts.append(tail_region.strip())
+    p2_src = "\n\n".join(p2_parts).strip()[:11000]
+    return p1_src, p2_src
+
+
+def audit_podcast_segments(
+    segments: List[Tuple[str, str]],
+    payload_md: str,
+) -> dict:
+    """
+    Deterministic, zero-cost Pre-TTS Script Fact-Check & Repetition Audit Gate.
+    Scans generated segments against the ground-truth Scoreboard (`payload_md`) BEFORE spending
+    any TTS credits or publishing, flagging:
+      1. Trade-vs-Waiver contradictions (calling a player traded this week a 'waiver pickup' / 'cut bait' / 'dumped').
+      2. Veteran-called-rookie hallucinations (calling a [3rd-Year+] veteran a 'rookie').
+      3. Duplicate Part 1 / Part 2 Trade segments (high 6-gram overlap between seg01a and seg01b).
+      4. Intra-segment repetition (first half vs. second half of any matchup repeating the same climax/quotes).
+      5. Truncated final segment / missing sign-off.
+    Returns `{seg_key: [list of human-readable violation strings]}`.
+    """
+    violations: dict = {}
+
+    # 1. Extract all players traded in Act 1
+    traded_players: set = set()
+    act1_m = re.search(r"## 🔄 ACT 1.*?(?=\n## |\Z)", payload_md, flags=re.S)
+    if act1_m:
+        for ln in act1_m.group(0).splitlines():
+            if "acquired:**" in ln:
+                rhs = ln.split("acquired:**", 1)[1]
+                rhs = re.sub(r"\(from [^)]+\)", "", rhs)
+                for chunk in rhs.split(","):
+                    p_nm = re.sub(r"\([^)]+\)", "", chunk).strip()
+                    p_nm = re.sub(r"\s+(III|II|IV|Jr\.?|Sr\.?)$", "", p_nm).strip()
+                    if len(p_nm) >= 5 and "D/ST" not in p_nm:
+                        traded_players.add(p_nm)
+
+    # 2. Extract all non-rookie veterans ([3rd-Year+]) from payload
+    veteran_players: set = set()
+    for m_vet in re.finditer(r"^- ([A-Z][A-Za-z'.-]+(?:\s+[A-Z][A-Za-z'.-]+){1,2})\s+\([A-Z]{2,4}\)\s+\[(?:3rd|4th|5th|6th|7th|8th|9th|10th|11th|12th|13th|14th|15th)-Year", payload_md, flags=re.M):
+        v_nm = re.sub(r"\s+(III|II|IV|Jr\.?|Sr\.?)$", "", m_vet.group(1)).strip()
+        if len(v_nm) >= 5:
+            veteran_players.add(v_nm)
+
+    def _shingles(txt: str, n: int = 6) -> set:
+        words = re.findall(r"[a-z0-9]+", txt.lower())
+        if len(words) < n:
+            return set()
+        return {" ".join(words[i : i + n]) for i in range(len(words) - n + 1)}
+
+    seg_map = dict(segments)
+
+    # Check A: Act 1 Part 1 vs Part 2 cross-segment repetition
+    if "seg01a_intro_trades_pt1" in seg_map and "seg01b_intro_trades_pt2" in seg_map:
+        sh_a = _shingles(seg_map["seg01a_intro_trades_pt1"], 6)
+        sh_b = _shingles(seg_map["seg01b_intro_trades_pt2"], 6)
+        shared = sh_a & sh_b
+        if len(shared) >= 4:
+            violations.setdefault("seg01b_intro_trades_pt2", []).append(
+                f"DUPLICATE ACT 1 CONTENT: Part 2 repeated {len(shared)} 6-word phrases already spoken in Part 1 "
+                f"(e.g. '{next(iter(shared))}'). Only cover Part 2's trades and Discord reactions not already discussed in Part 1!"
+            )
+
+    waiver_re = re.compile(r"\b(waiver|waivers|cut bait|dumped him|dropped him|scooped him off waivers|snagged him off waivers|off the wire)\b", re.I)
+    rookie_re = re.compile(r"\brookie\b", re.I)
+
+    for idx, (seg_key, seg_txt) in enumerate(segments):
+        low_txt = seg_txt.lower()
+
+        # Check B: Trade-vs-Waiver contradiction in Act 2 matchups
+        if "matchup" in seg_key and traded_players:
+            for p_nm in traded_players:
+                p_low = p_nm.lower()
+                last_nm = p_low.split()[-1] if " " in p_low else p_low
+                for m_p in re.finditer(re.escape(p_low), low_txt):
+                    win_s = max(0, m_p.start() - 160)
+                    win_e = min(len(low_txt), m_p.end() + 260)
+                    window = low_txt[win_s:win_e]
+                    if waiver_re.search(window):
+                        violations.setdefault(seg_key, []).append(
+                            f"FACT ERROR (TRADE vs WAIVER): Mentioned '{p_nm}' as a waiver pickup/cut, "
+                            f"but '{p_nm}' was ACQUIRED VIA TRADE this week (see Act 1 & Scoreboard provenance)!"
+                        )
+                        break
+
+        # Check C: Veteran called a rookie
+        for v_nm in veteran_players:
+            v_low = v_nm.lower()
+            for m_v in re.finditer(re.escape(v_low), low_txt):
+                win_s = max(0, m_v.start() - 90)
+                win_e = min(len(low_txt), m_v.end() + 180)
+                window = low_txt[win_s:win_e]
+                if rookie_re.search(window) and "not a rookie" not in window:
+                    violations.setdefault(seg_key, []).append(
+                        f"FACT ERROR (PLAYER TENURE): Called veteran '{v_nm}' a rookie! Check his [X-Year Veteran/Player] tag in the Scoreboard."
+                    )
+                    break
+
+        # Check D: Intra-segment repetition (first half vs second half of a matchup)
+        if "matchup" in seg_key:
+            lines = [ln for ln in seg_txt.splitlines() if ln.strip()]
+            if len(lines) >= 16:
+                mid_l = len(lines) // 2
+                sh_1 = _shingles("\n".join(lines[:mid_l]), 6)
+                sh_2 = _shingles("\n".join(lines[mid_l:]), 6)
+                shared_intra = sh_1 & sh_2
+                if len(shared_intra) >= 5:
+                    violations.setdefault(seg_key, []).append(
+                        f"INTRA-SEGMENT REPETITION: The second half of this matchup repeated {len(shared_intra)} 6-word phrases "
+                        f"from the first half (e.g. '{next(iter(shared_intra))}'). Write ONE cohesive narrative without recapping the same result twice!"
+                    )
+
+        # Check E: Final segment truncation / missing sign-off
+        if idx == len(segments) - 1:
+            last_lines_low = "\n".join(seg_txt.splitlines()[-4:]).lower()
+            has_signoff = any(
+                cue in last_lines_low
+                for cue in ("waiver", "next week", "next tuesday", "see you", "good luck", "hangover", "sign off", "that's a wrap", "until next", "offseason", "champ")
+            )
+            if not has_signoff or len(seg_txt.split()) < 260:
+                violations.setdefault(seg_key, []).append(
+                    "TRUNCATED OUTRO: The final segment ended abruptly without finishing bold picks or a proper Tuesday Morning Hangover sign-off!"
+                )
+
+    return violations
+
+
 def _resolve_podcast_script_models() -> Optional[List[str]]:
     """
     Returns preferred scriptwriter models for `gemini_podcast_generator.py`:
@@ -764,35 +912,42 @@ TASK (SEGMENT 1 OF {total_segs} — TIGHT COLD OPEN & WAIVER WIRE PULSE, 140–2
             _record_episode_facts(s1_txt)
             prev_label = "the Cold Open"
         elif split_trade_frenzy:
-            # BIG TRADE DEADLINE FRENZY (4+ trades!): Split Act 1 into TWO unhurried, high-voltage segments
-            # so Chris & Dave unpack EVERY major deal AND dive deep into the Discord collusion / Trade Commission controversy!
-            act1_full = sections["act1"][:16000]
+            # BIG TRADE DEADLINE FRENZY (4+ trades!): Physically partition Act 1 into TWO strictly disjoint
+            # sources so Part 1 covers Trades 1..mid (ZERO Discord controversy!) and Part 2 covers Trades mid+1..N
+            # plus the Discord Trade Controversy / Trade Commission debate — making repetition impossible!
+            act1_p1_src, act1_p2_src = _split_act1_for_two_parts(sections["act1"])
             p1a = f"""{base_rules}
 
-TASK (SEGMENT 1 OF {total_segs} — COLD OPEN & TRADE DEADLINE FRENZY PART 1, TARGET 560–680 WORDS, 26–34 HIGH-ENERGY TURNS):
+TASK (SEGMENT 1 OF {total_segs} — COLD OPEN & TRADE DEADLINE FRENZY PART 1, TARGET 520–640 WORDS, 24–32 HIGH-ENERGY TURNS):
 - High-energy broadcast open welcoming BFL listeners to Week {week} of the Tuesday Morning Hangover — **this was a MASSIVE {trade_count}-trade Trade Deadline week, so DO NOT RUSH IT!** (NO Week {week} game score or post-week record spoilers yet!)
-- Break down the FIRST HALF of the trades below in genuine, unhurried sports-talk detail: explain BOTH sides' roster/playoff strategy using ONLY their **entering-Week-{week}** records, flag when an eliminated or longshot team is shipping star talent to a title contender, and debate who won each deal!
-- End naturally setting up Part 2 ("And hold on, because we haven't even gotten to the trades that completely set the Discord chat on fire!").
+- Break down **ONLY the specific trades printed in PART 1 below** (do NOT invent or jump ahead to other trades or Discord roasts — Part 2 handles the remaining deals and Discord controversy!).
+- Explain BOTH sides' roster/playoff strategy using ONLY their **entering-Week-{week}** records and cite the exact trade tally printed below.
+- End naturally setting up Part 2 ("And hold on, because we're only halfway through the deadline deals—wait until you hear the trades that completely set the Discord chat on fire!").
 
---- ACT 1 (ALL {trade_count} TRADES & DISCORD CONTROVERSY) ---
-{act1_full}
+--- ACT 1 PART 1 (FIRST HALF OF TRADES ONLY) ---
+{act1_p1_src}
 """
-            s1a_txt = _get_or_write_segment("seg01a_intro_trades_pt1", f"[1/{total_segs}] Writing Trade Deadline Frenzy Part 1 ({trade_count} trades)", p1a, min_words=280)
+            s1a_txt = _get_or_write_segment("seg01a_intro_trades_pt1", f"[1/{total_segs}] Writing Trade Deadline Frenzy Part 1 ({trade_count} trades)", p1a, min_words=260)
             segments.append(("seg01a_intro_trades_pt1", s1a_txt))
             _record_episode_facts(s1a_txt)
 
+            # Give Part 2 a crisp summary of Part 1's exact lines so it NEVER re-covers a Part 1 deal!
+            p1a_recap = "\n".join(s1a_txt.splitlines()[:12])[:1400]
             p1b = f"""{base_rules}
 
 TASK (SEGMENT 2 OF {total_segs} — TRADE DEADLINE FRENZY PART 2 & DISCORD CONTROVERSY / TRADE COMMISSION DEBATE, TARGET 560–680 WORDS, 26–34 HIGH-ENERGY TURNS):
-- Jump STRAIGHT into the remaining trades and the **Discord Trade Controversy / Collusion / Trade Commission debate** (NO re-intro!).{_continuity_hint("Trade Deadline Frenzy Part 1")}
-- Cover the remaining deals NOT already broken down in Part 1 using ONLY **entering-Week-{week}** records (NO Week {week} score spoilers!).
+- Jump STRAIGHT into the **remaining trades printed in PART 2 below** and the **Discord Trade Controversy / Collusion / Trade Commission debate** (NO re-intro, and DO NOT re-break down the deals already covered in Part 1!).{_continuity_hint("Trade Deadline Frenzy Part 1")}
+- Cover ONLY the deals in PART 2 below using ONLY **entering-Week-{week}** records (NO Week {week} score spoilers!).
 - **DIVE HEADFIRST INTO THE DISCORD CONTROVERSY:** Quote the real timestamped Discord complaints, accusations, ChatGPT roasts, apologies, and Nick's Commissioner/Trade Commission defense verbatim! Have Chris and Dave genuinely debate BOTH sides (is the "only veto clear collusion" bar right, or should the BFL vote to move up the trade deadline next offseason so eliminated teams can't fuel title contenders?).
 - End crisply on a clean handoff into the Week {week} games ("Alright, enough trade-desk fireworks—let's see how all these rosters actually held up on the field!").
 
---- ACT 1 (ALL {trade_count} TRADES & DISCORD CONTROVERSY) ---
-{act1_full}
+--- ALREADY COVERED IN PART 1 (DO NOT RE-EXPLAIN THESE DEALS!) ---
+{p1a_recap}
+
+--- ACT 1 PART 2 (REMAINING TRADES & DISCORD CONTROVERSY ONLY) ---
+{act1_p2_src}
 """
-            s1b_txt = _get_or_write_segment("seg01b_intro_trades_pt2", f"[2/{total_segs}] Writing Trade Deadline Controversy & Fallout Part 2", p1b, min_words=280)
+            s1b_txt = _get_or_write_segment("seg01b_intro_trades_pt2", f"[2/{total_segs}] Writing Trade Deadline Controversy & Fallout Part 2", p1b, min_words=260)
             segments.append(("seg01b_intro_trades_pt2", s1b_txt))
             _record_episode_facts(s1b_txt)
             prev_label = "the Trade Deadline Frenzy & Controversy Debate"
@@ -846,19 +1001,20 @@ TASK (SEGMENT {seg_num} OF {total_segs} — DEDICATED MATCHUP DEEP-DIVE #{idx} O
             seg_key = f"seg{seg_num:02d}_matchup_{idx:02d}"
             seg_txt = _get_or_write_segment(seg_key, f"[{seg_num}/{total_segs}] Writing Dedicated Matchup Deep-Dive #{idx}/{len(matchups)}", prompt_m, min_words=280)
 
-            # Flash-Lite sometimes wraps up early (~420-520 words); if under 620 words, do one crisp
-            # non-repetitive continuation pass covering untouched roster/trend/outlook layers!
-            if len(seg_txt.split()) < 620:
-                last_lines = "\n".join(seg_txt.splitlines()[-4:])
+            # If a segment wraps up genuinely short (< 520 words), do ONE crisp continuation pass
+            # feeding the ENTIRE transcript already spoken so it NEVER repeats any score, quote, or bio!
+            if len(seg_txt.split()) < 520:
                 next_spk = "Dave" if seg_txt.splitlines()[-1].startswith("Chris:") else "Chris"
                 cont_prompt = f"""{base_rules}
 
-TASK (CONTINUATION — ADD ~320–400 WORDS / 14–18 TURNS TO THIS SAME MATCHUP):
-- You are continuing Chris & Dave's conversation on THIS EXACT matchup right after:
-{last_lines}
-- Start immediately with `{next_spk}:` — do NOT re-introduce the game or repeat points already covered!
-- Dig deeper into the rich details from the source below that haven't been unpacked yet: specific Draft Pick vs. Reality steals/busts, 3-game NFL player usage trends, Looking Ahead injury/depth vulnerabilities, or all-time H2H rivalry & stretch-run implications.
-- End cleanly on the final verdict for THIS matchup.
+TASK (CONTINUATION — ADD ~260–340 WORDS / 12–16 TURNS TO THIS SAME MATCHUP):
+- You are continuing Chris & Dave's conversation on THIS EXACT matchup immediately after the transcript below.
+- Start immediately with `{next_spk}:`!
+- **STRICT ANTI-REPETITION RULE:** EVERY SINGLE LINE in `ALREADY SPOKEN ON AIR` below has ALREADY been recorded. DO NOT repeat the final score, DO NOT re-quote any Discord message already read, DO NOT repeat any owner's historical bio/drought/Super Bowl losses already mentioned above!
+- ONLY add genuinely NEW untouched layers from the Matchup Source below (untouched roster performances, 3-game usage trends, Looking Ahead injury/depth vulnerabilities, or Week {week + 1} stretch-run implications) and close cleanly.
+
+--- ALREADY SPOKEN ON AIR (DO NOT REPEAT ANYTHING BELOW!) ---
+{seg_txt}
 
 --- MATCHUP SOURCE ---
 {trimmed_m}
@@ -954,6 +1110,60 @@ TASK (FINAL SEGMENT {total_segs} OF {total_segs} — WEEK {week + 1} MATCHUP PRE
 """
         end_key = f"seg{total_segs:02d}_week_preview_outro"
         segments.append((end_key, _get_or_write_segment(end_key, f"[{total_segs}/{total_segs}] Writing Week {week + 1} Preview, Leverage Swings & Bold Picks", p_preview, min_words=240)))
+
+        # --- AUTOMATED PRE-TTS FACT-CHECK & REPETITION AUDIT GATE ---
+        # Verify every segment BEFORE spending any TTS credits or publishing!
+        # Any offending segment gets 1 targeted auto-repair rewrite with the exact violation list.
+        audit_issues = audit_podcast_segments(segments, payload_md)
+        if audit_issues:
+            print(f"🔎 Pre-TTS Script Audit Gate flagged {len(audit_issues)} segment(s) — running targeted auto-repair...")
+            prompt_lookup = {}
+            if split_trade_frenzy:
+                prompt_lookup["seg01a_intro_trades_pt1"] = p1a
+                prompt_lookup["seg01b_intro_trades_pt2"] = p1b
+            prompt_lookup[st_key] = p_standings
+            prompt_lookup[end_key] = p_preview
+            repaired_segments = []
+            for skey, stxt in segments:
+                issues_for_seg = audit_issues.get(skey)
+                if not issues_for_seg:
+                    repaired_segments.append((skey, stxt))
+                    continue
+                bullet_errs = "\n".join(f"  - {e}" for e in issues_for_seg)
+                print(f"   🛠️  Auto-repairing `{skey}` ({len(issues_for_seg)} issue(s))...")
+                repair_prompt = f"""{base_rules}
+
+TASK (TARGETED SCRIPT FACT-CHECK & ANTI-REPETITION REPAIR FOR `{skey}`):
+Fix EVERY violation flagged by the Automated Fact-Check Audit below while preserving the exact natural Chris & Dave energy, pacing, and accurate stats from the original draft!
+- Violations to FIX COMPLETELY:
+{bullet_errs}
+- Output the clean, repaired Chris:/Dave: dialogue ONLY (no explanations, no markdown headers).
+
+--- ORIGINAL DRAFT TO REPAIR ---
+{stxt}
+"""
+                try:
+                    raw_rep = _call_gemini(
+                        repair_prompt,
+                        api_key,
+                        response_mime="text/plain",
+                        temperature=0.65,
+                        timeout=120,
+                        models_override=script_models,
+                    )
+                    rep_txt = _sanitize_script(raw_rep)
+                    if rep_txt and len(rep_txt.split()) >= 160:
+                        stxt = rep_txt
+                        if work_dir:
+                            (work_dir / f"{skey}.txt").write_text(stxt + "\n", encoding="utf-8")
+                        print(f"   ✅ Repaired `{skey}` ({len(stxt.split())} words)")
+                except Exception as rep_exc:
+                    print(f"   ⚠️ Auto-repair skipped for `{skey}`: {rep_exc}")
+                repaired_segments.append((skey, stxt))
+            segments = repaired_segments
+        else:
+            print("✅ Pre-TTS Script Audit Gate: 0 factual/repetition issues detected across all segments!")
+
         return segments
 
     # STANDARD 16-20 MINUTE MODE: 6 tightly-paced segments (~450-540 words each)

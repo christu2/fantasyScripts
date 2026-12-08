@@ -1262,7 +1262,7 @@ def _call_gemini(
         for model in models:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
-            max_out = 8192 if "pro" in model else 4096
+            max_out = 16384 if ("pro" in model or "3." in model) else 8192
             gen_cfg = {"temperature": float(temperature), "maxOutputTokens": max_out}
             if response_mime == "application/json":
                 gen_cfg["responseMimeType"] = "application/json"
