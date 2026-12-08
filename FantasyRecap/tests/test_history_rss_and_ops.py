@@ -984,6 +984,93 @@ class TestProcessLockAndRSSBuilder(unittest.TestCase):
             self.assertTrue(rpt_block.exists())
             self.assertIn("BLOCKED", rpt_block.read_text(encoding="utf-8"))
 
+    def test_podcast_chapters_id3_embedding_show_notes_and_podcast2_rss(self):
+        import shutil
+        import subprocess
+        from FantasyRecap.gemini_podcast_generator import (
+            assemble_packaged_episode,
+            build_chapter_title_for_segment,
+            build_episode_show_notes,
+        )
+        from FantasyRecap.podcast_rss_builder import add_episode_to_rss
+
+        sample_payload = (
+            "**THIS WEEK'S PODCAST THEME:** The Penultimate Week.\n\n"
+            "## 🔄 ACT 1: TRADE DEADLINE FRENZY\n"
+            "#### 🔄 Trade (Week 13): A <---> B\n#### 🔄 Trade (Week 13): C <---> D\n"
+            "#### 🔄 Trade (Week 13): E <---> F\n#### 🔄 Trade (Week 13): G <---> H\n\n"
+            "## 🏈 ACT 2: MATCHUP-BY-MATCHUP DEEP DIVE\n"
+            "### 🏟️ MATCHUP #1 OF 2: Samran Mirza vs rej hoxha\n**Final Score:** 96.94 to 93.10\n"
+            "### 🏟️ MATCHUP #2 OF 2: Nick Christus vs Dino Davros\n**Final Score:** 81.26 to 68.82\n\n"
+            "## 🏆 ACT 3: STANDINGS\n"
+        )
+        # 1. Chapter titles must be spoiler-free (owner names only, no scores)
+        ch1 = build_chapter_title_for_segment("seg01a_intro_trades_pt1", sample_payload, 13)
+        ch2 = build_chapter_title_for_segment("seg03_matchup_01", sample_payload, 13)
+        self.assertIn("Trade Deadline Frenzy", ch1)
+        self.assertEqual(ch2, "Samran Mirza vs. rej hoxha")
+        self.assertNotIn("96.94", ch2)
+
+        # 2. Embed real ID3v2 chapters & metadata into MP3 via assemble_packaged_episode + verify with ffprobe
+        if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            sr = 24000
+            chunk_pcm = b"\x00\x00" * (sr * 2)  # 2 seconds of silence per chunk
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                mp3_out = td_p / "test_chapters.mp3"
+                chapters_out = []
+                assemble_packaged_episode(
+                    [(chunk_pcm, sr), (chunk_pcm, sr)],
+                    mp3_out,
+                    enable_packaging=False,
+                    pause_ms=200,
+                    chapter_specs=[(0, ch1), (1, ch2)],
+                    chapters_out=chapters_out,
+                    id3_tags={"title": "Week 13 Test", "artist": "BFL Studio Desk"},
+                )
+                self.assertEqual(len(chapters_out), 2)
+                self.assertEqual(chapters_out[0]["startTime"], 0.0)
+                self.assertGreater(chapters_out[1]["startTime"], 1.5)
+
+                pr = subprocess.run(
+                    ["ffprobe", "-v", "error", "-show_chapters", "-of", "json", str(mp3_out)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+                )
+                probed_chs = json.loads(pr.stdout).get("chapters", [])
+                self.assertEqual(len(probed_chs), 2)
+                self.assertEqual(probed_chs[1]["tags"]["title"], "Samran Mirza vs. rej hoxha")
+
+                # 3. Show notes + Podcasting 2.0 RSS tags (chapters + transcript + content:encoded)
+                sn = build_episode_show_notes(sample_payload, 2026, 13, chapters_out)
+                self.assertIn("00:00 — Cold Open & Trade Deadline Frenzy", sn["plain_notes"])
+                self.assertIn("<li><strong>00:00</strong>", sn["html_notes"])
+                self.assertLess(len(sn["discord_notes"]), 1400)
+
+                rss_res = add_episode_to_rss(
+                    season=2026,
+                    week=13,
+                    audio_path=str(mp3_out),
+                    title="Week 13 Test",
+                    notes=sn["plain_notes"],
+                    notes_html=sn["html_notes"],
+                    chapters=chapters_out,
+                    transcript_text="Chris: Hello!\nDave: Let's go!",
+                    episode_type="gemini",
+                    base_url="https://example.com/pod",
+                    rss_dir=td_p / "rss",
+                )
+                feed_xml = Path(rss_res["feed_path"]).read_text(encoding="utf-8")
+                self.assertIn("podcast:chapters", feed_xml)
+                self.assertIn("podcast:transcript", feed_xml)
+                self.assertIn("content:encoded", feed_xml)
+                self.assertIn("itunes:summary", feed_xml)
+                # Confirm copied MP3 in rss/episodes preserved embedded ID3 chapters!
+                pr2 = subprocess.run(
+                    ["ffprobe", "-v", "error", "-show_chapters", "-of", "json", rss_res["mp3_path"]],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+                )
+                self.assertEqual(len(json.loads(pr2.stdout).get("chapters", [])), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1962,6 +1962,181 @@ def _load_audio_as_stereo_f32(audio_path: Path, sample_rate: int = 44100) -> np.
     return arr.reshape(-1, 2)
 
 
+def _format_chapter_ts(seconds: float) -> str:
+    """Formats chapter start seconds as clickable `MM:SS` (or `H:MM:SS` for >60 min episodes)."""
+    total = max(0, int(round(seconds)))
+    hrs, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hrs:
+        return f"{hrs}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+def _escape_ffmeta(val: str) -> str:
+    """Escapes special characters for FFmpeg `;FFMETADATA1` files."""
+    return (
+        str(val or "")
+        .replace("\\", "\\\\")
+        .replace("=", "\\=")
+        .replace(";", "\\;")
+        .replace("#", "\\#")
+        .replace("\n", " ")
+        .strip()
+    )
+
+
+def build_chapter_title_for_segment(seg_key: str, payload_md: str, week: int) -> str:
+    """
+    Returns a crisp, SPOILER-FREE broadcast chapter title for any podcast segment
+    (owner names only for matchups — never includes final scores so listeners can skip
+    straight to their game without spoiling who won!).
+    """
+    if seg_key == "seg01a_intro_trades_pt1":
+        return "Cold Open & Trade Deadline Frenzy (Pt. 1)"
+    if seg_key == "seg01b_intro_trades_pt2":
+        return "Trade Deadline Controversy & Fallout (Pt. 2)"
+    if "playoff_intro" in seg_key:
+        return f"Week {week} Playoff Cold Open"
+    if "intro_trades" in seg_key:
+        has_trades = "#### 🔄 Trade" in (payload_md or "")
+        return "Cold Open & Trade Desk" if has_trades else "Cold Open & League Pulse"
+    if "standings_outro" in seg_key:
+        return "Final Regular Season Standings & Playoff Field" if week == 14 else "Division Races & Playoff Picture"
+    if "week_preview_outro" in seg_key:
+        return f"Week {week + 1} Preview, Leverage Swings & Bold Picks"
+    if "playoff_bracket_outro" in seg_key:
+        return "Season Finale Wrap-Up & Draft Order" if week == 17 else f"Bracket Reset & Week {week + 1} Preview"
+    if "losers_bracket" in seg_key:
+        return "Loser's Bracket: #1 Draft Pick Choice"
+    if "playoff_consol" in seg_key:
+        return "3rd Place Cash Payout & Consolation Desk" if week == 17 else "Playoff Consolation Desk"
+
+    sec = extract_scoreboard_sections(payload_md or "")
+    m_blocks = sec.get("matchups") or []
+
+    def _owners_from_matchup_block(m_blk: str) -> str:
+        first_ln = next((ln.strip() for ln in m_blk.splitlines() if ln.strip()), "")
+        # Example: "### 🏟️ MATCHUP #1 OF 8: Samran Mirza (Entering Week 13: 9-3, Streak: L2) vs rej hoxha (...)"
+        after_colon = first_ln.split(":", 1)[1].strip() if ":" in first_ln else first_ln
+        after_colon = re.sub(r"\s*\[[^\]]+\]\s*$", "", after_colon).strip()
+        # Strip parenthetical entering-week records/streaks for crisp, clean chapter titles
+        after_colon = re.sub(r"\s*\([^)]*\)", "", after_colon).strip()
+        after_colon = re.sub(r"\s+vs\.?\s+", " vs. ", after_colon, flags=re.I)
+        after_colon = re.sub(r"\s{2,}", " ", after_colon).strip()
+        return after_colon[:72] if after_colon else ""
+
+    m_num = re.search(r"_matchup_(\d{2})", seg_key)
+    if m_num:
+        idx = int(m_num.group(1)) - 1
+        if 0 <= idx < len(m_blocks):
+            lbl = _owners_from_matchup_block(m_blocks[idx])
+            if lbl:
+                return lbl
+        return f"Matchup #{idx + 1}"
+
+    wb_num = re.search(r"_playoff_wb_(\d{2})", seg_key)
+    if wb_num:
+        idx = int(wb_num.group(1)) - 1
+        wb_m, _, _ = partition_playoff_matchups(m_blocks)
+        if 0 <= idx < len(wb_m):
+            lbl = _owners_from_matchup_block(wb_m[idx])
+            prefix = "Super Bowl: " if week == 17 else ("Semifinal: " if week == 16 else "Quarterfinal: ")
+            if lbl:
+                return f"{prefix}{lbl}"
+        return f"Playoff Game #{idx + 1}"
+
+    pair_num = re.search(r"_matchups_(\d+)", seg_key)
+    if pair_num:
+        p_idx = int(pair_num.group(1))
+        return f"Matchups Recap — Group {p_idx}"
+
+    return seg_key.replace("_", " ").title()
+
+
+def build_episode_show_notes(
+    payload_md: str,
+    season: int,
+    week: int,
+    chapters: List[dict],
+    *,
+    hub_url: str = "https://storage.googleapis.com/bfl-hub-7x9k2/index.html",
+) -> dict:
+    """
+    Generates industry-standard, SPOILER-FREE broadcast show notes for Apple Podcasts,
+    Pocket Casts, YouTube Music, Discord, and the BFL League Hub:
+      - Crisp 2-sentence spoiler-free episode hook (theme, trade count, playoff stakes)
+      - Clickable `MM:SS` chapter jump guide (tappable in Apple Podcasts / YouTube Music / Pocket Casts)
+      - Direct link to the BFL League Hub & Interactive Playoff Machine
+    Returns `{"summary", "plain_notes", "html_notes", "discord_notes"}`.
+    """
+    import html as _html
+
+    sec = extract_scoreboard_sections(payload_md or "")
+    trade_count = len(re.findall(r"^#### 🔄 Trade", sec.get("act1", ""), flags=re.M))
+    theme_m = re.search(r"\*\*THIS WEEK'S PODCAST THEME:\*\*\s*(.+)", payload_md or "")
+    theme_str = theme_m.group(1).strip() if theme_m else ""
+
+    # Build a punchy, spoiler-free 2-sentence summary
+    if week == 17:
+        hook = f"It's BFL Season {season} Championship Week! Chris & Dave break down The Jabroni Trophy finale, the 3rd-Place cash payout showdown, and the Loser's Bracket battle for 1st choice of next year's draft pick."
+    elif week >= 15:
+        rd_nm = "Quarterfinals" if week == 15 else "Re-Seeded Semifinals"
+        hook = f"Playoff football has arrived in the BFL! Chris & Dave unpack the Week {week} {rd_nm}, Loser's Bracket draft-slot stakes, and the road to The Jabroni Trophy."
+    else:
+        parts = []
+        if theme_str:
+            parts.append(f"Week {week} in the Beasts Football League: {theme_str}")
+        else:
+            parts.append(f"Chris & Dave break down all 8 Week {week} Beasts Football League matchups, live probability swings, and Discord trash talk.")
+        if trade_count >= 4:
+            parts.append(f"We kick things off with an unhurried two-part breakdown of a wild {trade_count}-trade deadline frenzy and the Discord Trade Commission firestorm before diving into every game, the 4 division races, and Week {week + 1} leverage picks.")
+        elif trade_count >= 1:
+            parts.append(f"Includes our Trade Desk breakdown ({trade_count} deal{'s' if trade_count != 1 else ''}), full matchup deep dives, division tiebreakers, and Week {week + 1} bold picks.")
+        else:
+            parts.append(f"Full game-by-game deep dives, updated Monte Carlo playoff odds, 4 division races, and Week {week + 1} bold picks.")
+        hook = " ".join(parts)
+
+    ch_lines_plain = []
+    ch_lines_html = []
+    ch_lines_discord = []
+    for ch in chapters or []:
+        ts = _format_chapter_ts(float(ch.get("startTime", 0.0)))
+        title = str(ch.get("title", "")).strip()
+        if not title:
+            continue
+        ch_lines_plain.append(f"{ts} — {title}")
+        ch_lines_html.append(f"<li><strong>{ts}</strong> — {_html.escape(title)}</li>")
+        ch_lines_discord.append(f"`{ts}` {title}")
+
+    plain_parts = [hook]
+    if ch_lines_plain:
+        plain_parts.append("CHAPTERS (TAP TO SKIP):\n" + "\n".join(ch_lines_plain))
+    if hub_url:
+        plain_parts.append(f"Live Standings & Interactive Playoff Machine: {hub_url}")
+    plain_notes = "\n\n".join(plain_parts)
+
+    html_parts = [f"<p>{_html.escape(hook)}</p>"]
+    if ch_lines_html:
+        html_parts.append("<h3>Chapters</h3><ul>" + "".join(ch_lines_html) + "</ul>")
+    if hub_url:
+        safe_h = _html.escape(hub_url, quote=True)
+        html_parts.append(f'<p>📊 <a href="{safe_h}">BFL League Hub &amp; Interactive Playoff Machine</a></p>')
+    html_notes = "".join(html_parts)
+
+    # Keep Discord notes crisp and safely inside Discord's 2,000-char message limit
+    disc_parts = [hook]
+    if ch_lines_discord:
+        disc_parts.append("⏱️ **Chapters:**\n" + "\n".join(ch_lines_discord))
+    discord_notes = "\n\n".join(disc_parts)[:1350]
+
+    return {
+        "summary": hook,
+        "plain_notes": plain_notes,
+        "html_notes": html_notes,
+        "discord_notes": discord_notes,
+    }
+
+
 def assemble_packaged_episode(
     pcm_chunks: List[Tuple[bytes, int]],
     mp3_path: Path,
@@ -1971,6 +2146,10 @@ def assemble_packaged_episode(
     enable_packaging: bool = True,
     pause_ms: int = 600,
     bitrate: str = "128k",
+    chapter_specs: Optional[List[Tuple[int, str]]] = None,
+    chapters_out: Optional[List[dict]] = None,
+    cover_art_path: Optional[Path] = None,
+    id3_tags: Optional[dict] = None,
 ) -> Tuple[Path, float]:
     """
     Studio mastering + show packaging pipeline:
@@ -2025,6 +2204,8 @@ def assemble_packaged_episode(
 
         pieces: List[np.ndarray] = []
         pause_arr = np.zeros((int(sr_out * (pause_ms / 1000.0)), 2), dtype=np.float32)
+        chunk_start_samples: Dict[int, int] = {0: 0}
+        cur_samples = 0
 
         if enable_packaging:
             assets = get_packaging_assets()
@@ -2046,6 +2227,7 @@ def assemble_packaged_episode(
             first_mix[: len(intro_arr)] += intro_arr * duck[:, None]
             first_mix[voice_start : voice_start + len(first)] += first
             pieces.append(first_mix)
+            cur_samples += len(first_mix)
 
             pre_b = np.zeros((int(0.35 * sr_out), 2), dtype=np.float32)
             post_b = np.zeros((int(0.25 * sr_out), 2), dtype=np.float32)
@@ -2053,11 +2235,17 @@ def assemble_packaged_episode(
             post_gb = np.zeros((int(0.30 * sr_out), 2), dtype=np.float32)
             for idx in range(1, len(norm_chunks)):
                 if (idx - 1) in bumper_set:
-                    pieces.extend([pre_b, bumper_arr, post_b, norm_chunks[idx]])
+                    pieces.extend([pre_b, bumper_arr, post_b])
+                    cur_samples += len(pre_b) + len(bumper_arr) + len(post_b)
                 elif (idx - 1) in game_bumper_set:
-                    pieces.extend([pre_gb, game_bumper_arr, post_gb, norm_chunks[idx]])
+                    pieces.extend([pre_gb, game_bumper_arr, post_gb])
+                    cur_samples += len(pre_gb) + len(game_bumper_arr) + len(post_gb)
                 else:
-                    pieces.extend([pause_arr, norm_chunks[idx]])
+                    pieces.append(pause_arr)
+                    cur_samples += len(pause_arr)
+                chunk_start_samples[idx] = cur_samples
+                pieces.append(norm_chunks[idx])
+                cur_samples += len(norm_chunks[idx])
 
             # Mix outro theme gently rising over the final 0.75s of speech and resolving smoothly
             body = np.concatenate(pieces, axis=0)
@@ -2068,10 +2256,40 @@ def assemble_packaged_episode(
             final_mix[len(body) - overlap : len(body) - overlap + len(outro_arr)] += outro_arr
         else:
             for idx, ch in enumerate(norm_chunks):
+                chunk_start_samples[idx] = cur_samples
                 pieces.append(ch)
+                cur_samples += len(ch)
                 if idx < len(norm_chunks) - 1:
                     pieces.append(pause_arr)
+                    cur_samples += len(pause_arr)
             final_mix = np.concatenate(pieces, axis=0)
+
+        total_dur_sec = len(final_mix) / float(sr_out)
+
+        # Resolve exact millisecond-accurate chapter timestamps from sample offsets
+        resolved_chapters: List[dict] = []
+        if chapter_specs:
+            valid_specs = [
+                (c_idx, c_title)
+                for c_idx, c_title in sorted(chapter_specs, key=lambda x: x[0])
+                if c_idx in chunk_start_samples and str(c_title or "").strip()
+            ]
+            for i_ch, (c_idx, c_title) in enumerate(valid_specs):
+                st_s = 0.0 if i_ch == 0 else (chunk_start_samples[c_idx] / float(sr_out))
+                en_s = (
+                    (chunk_start_samples[valid_specs[i_ch + 1][0]] / float(sr_out))
+                    if i_ch + 1 < len(valid_specs)
+                    else total_dur_sec
+                )
+                if en_s > st_s:
+                    resolved_chapters.append({
+                        "startTime": round(st_s, 2),
+                        "endTime": round(en_s, 2),
+                        "title": str(c_title).strip(),
+                    })
+        if chapters_out is not None:
+            chapters_out.clear()
+            chapters_out.extend(resolved_chapters)
 
         # Gentle soft-clip safety ceiling (-1.0 dBFS) so overlaps never distort
         peak = float(np.max(np.abs(final_mix))) + 1e-9
@@ -2086,20 +2304,58 @@ def assemble_packaged_episode(
             wf.setframerate(sr_out)
             wf.writeframes(pcm16.tobytes())
 
+        # Build FFmpeg `;FFMETADATA1` file with ID3v2 tags + native CHAP/CTOC chapter frames
+        meta_path = tmp / "chapters.ffmeta"
+        meta_lines = [";FFMETADATA1"]
+        for k_tag, v_tag in (id3_tags or {}).items():
+            if v_tag:
+                meta_lines.append(f"{k_tag}={_escape_ffmeta(str(v_tag))}")
+        for ch in resolved_chapters:
+            st_ms = max(0, int(round(ch["startTime"] * 1000)))
+            en_ms = max(st_ms + 100, int(round(ch["endTime"] * 1000)))
+            meta_lines.extend([
+                "[CHAPTER]",
+                "TIMEBASE=1/1000",
+                f"START={st_ms}",
+                f"END={en_ms}",
+                f"title={_escape_ffmeta(ch['title'])}",
+            ])
+        meta_path.write_text("\n".join(meta_lines) + "\n", encoding="utf-8")
+
+        has_cover = bool(cover_art_path and Path(cover_art_path).is_file())
         enc_cmd = [
             ffmpeg_bin, "-y",
             "-i", str(master_wav),
+            "-i", str(meta_path),
+        ]
+        if has_cover:
+            enc_cmd.extend(["-i", str(cover_art_path)])
+        enc_cmd.extend([
+            "-map", "0:a",
+            "-map_metadata", "1",
+            "-map_chapters", "1",
+        ])
+        if has_cover:
+            enc_cmd.extend([
+                "-map", "2:v",
+                "-c:v", "mjpeg",
+                "-disposition:v:0", "attached_pic",
+                "-metadata:s:v", "title=Album cover",
+                "-metadata:s:v", "comment=Cover (front)",
+            ])
+        enc_cmd.extend([
             "-ar", str(sr_out),
             "-ac", "2",
             "-c:a", "libmp3lame",
             "-b:a", bitrate,
+            "-id3v2_version", "3",
             str(mp3_path),
-        ]
+        ])
         res = subprocess.run(enc_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"ffmpeg MP3 encoding failed: {res.stderr[:400]}")
 
-        return mp3_path, len(final_mix) / float(sr_out)
+        return mp3_path, total_dur_sec
 
 
 def master_wav_to_mp3(wav_path: Path, mp3_path: Path, bitrate: str = "128k") -> Path:
@@ -2161,23 +2417,69 @@ def run_generator(
     # drops long connections with RemoteDisconnected (previously seen on 750-800+ word chunks).
     chunk_word_cap = 650
     bumper_after_indices: List[int] = []
+    game_bumper_after_indices: List[int] = []
+    chapter_specs: List[Tuple[int, str]] = []
+    payload_md = ""
+    transcript_txt = ""
+    payload_path = OUTPUT_DIR / f"notebook_payload_week_{week}_{season}.md"
+    if payload_path.exists():
+        payload_md = payload_path.read_text(encoding="utf-8")
+
+    def _map_segments_to_chunks_and_chapters(seg_list: List[Tuple[str, str]]) -> List[str]:
+        """Splits segments into <=650w TTS chunks while recording exact bumper & chapter indices."""
+        chunks_out: List[str] = []
+        bumper_after_indices.clear()
+        game_bumper_after_indices.clear()
+        chapter_specs.clear()
+        for seg_idx, (seg_name, seg_text) in enumerate(seg_list):
+            seg_chunks = split_script_into_tts_chunks(seg_text, max_words=chunk_word_cap)
+            if not seg_chunks:
+                continue
+            first_chunk_idx = len(chunks_out)
+            chapter_specs.append((first_chunk_idx, build_chapter_title_for_segment(seg_name, payload_md, week)))
+            # Insert a full broadcast act bumper right before Act 3 (standings/outro)
+            if "standings_outro" in seg_name and chunks_out:
+                bumper_after_indices.append(len(chunks_out) - 1)
+            chunks_out.extend(seg_chunks)
+            # Insert a full broadcast act bumper right after Act 1
+            if ("intro_trades" in seg_name and "pt1" not in seg_name) or "trades_controversy_pt2" in seg_name or "playoff_intro" in seg_name:
+                if seg_idx < len(seg_list) - 1:
+                    bumper_after_indices.append(len(chunks_out) - 1)
+            # Insert a crisp game-transition chime after EVERY Act 2 matchup segment
+            elif any(k in seg_name for k in ("_matchup_", "_playoff_wb_", "_playoff_consol", "_losers_bracket")):
+                if seg_idx < len(seg_list) - 1:
+                    game_bumper_after_indices.append(len(chunks_out) - 1)
+        return chunks_out
 
     if remaster_only:
         cached_pcms = sorted(work_dir.glob(f"chunk_*_{chris_voice}_{dave_voice}.pcm"))
         if not cached_pcms:
             raise FileNotFoundError(f"No cached PCM chunks found in {work_dir} for --remaster.")
         pcm_results = [(p.read_bytes(), 24000) for p in cached_pcms]
-        # Place act bumpers after Act 1 (chunk 0) and before Act 3 (last chunk) when >= 3 chunks
-        if len(pcm_results) >= 3:
-            bumper_after_indices = [0, len(pcm_results) - 2]
-        print(f"🎛️  Remastering {len(pcm_results)} cached PCM chunk(s) with 2-pass linear loudnorm & show packaging...")
+        cached_segments_file = work_dir / "segments.json"
+        if cached_segments_file.exists():
+            remaster_segs = [tuple(x) for x in json.loads(cached_segments_file.read_text(encoding="utf-8"))]
+            rebuilt_chunks = _map_segments_to_chunks_and_chapters(remaster_segs)
+            transcript_txt = "\n\n".join(text for _, text in remaster_segs if text.strip())
+            if len(rebuilt_chunks) != len(pcm_results):
+                # Fallback if chunk count ever differs from cached PCM count
+                chapter_specs.clear()
+                bumper_after_indices.clear()
+                game_bumper_after_indices.clear()
+                if len(pcm_results) >= 3:
+                    bumper_after_indices.extend([0, len(pcm_results) - 2])
+        elif len(pcm_results) >= 3:
+            bumper_after_indices.extend([0, len(pcm_results) - 2])
+        if not transcript_txt and script_out.exists():
+            transcript_txt = script_out.read_text(encoding="utf-8")
+        print(f"🎛️  Remastering {len(pcm_results)} cached PCM chunk(s) with 2-pass linear loudnorm, chapters & cover art...")
     else:
         if from_script:
             script_text = Path(from_script).read_text(encoding="utf-8")
+            transcript_txt = script_text
             tts_chunks = split_script_into_tts_chunks(script_text, max_words=chunk_word_cap)
             print(f"📄 Loaded existing script ({len(tts_chunks)} TTS chunk(s)): {from_script}")
         else:
-            payload_path = OUTPUT_DIR / f"notebook_payload_week_{week}_{season}.md"
             if not payload_path.exists():
                 raise FileNotFoundError(
                     f"Weekly Scoreboard payload not found at {payload_path}. "
@@ -2188,7 +2490,6 @@ def run_generator(
                 segments = [tuple(x) for x in json.loads(cached_segments_file.read_text(encoding="utf-8"))]
                 print(f"♻️  Resuming from cached script segments ({len(segments)} segments): {cached_segments_file}")
             else:
-                payload_md = payload_path.read_text(encoding="utf-8")
                 segments = generate_dialogue_script(
                     payload_md,
                     season,
@@ -2221,25 +2522,8 @@ def run_generator(
                         "rss": None,
                     }
 
-            tts_chunks = []
-            game_bumper_after_indices: List[int] = []
-            for seg_idx, (seg_name, seg_text) in enumerate(segments):
-                seg_chunks = split_script_into_tts_chunks(seg_text, max_words=chunk_word_cap)
-                if not seg_chunks:
-                    continue
-                # Insert a full broadcast act bumper right before Act 3 (standings/outro)
-                if "standings_outro" in seg_name and tts_chunks:
-                    bumper_after_indices.append(len(tts_chunks) - 1)
-                tts_chunks.extend(seg_chunks)
-                # Insert a full broadcast act bumper right after Act 1 (single intro/trades or Part 2 of Trade Frenzy)
-                if ("intro_trades" in seg_name and "pt1" not in seg_name) or "trades_controversy_pt2" in seg_name or "playoff_intro" in seg_name:
-                    if seg_idx < len(segments) - 1:
-                        bumper_after_indices.append(len(tts_chunks) - 1)
-                # Insert a crisp game-transition chime after EVERY Act 2 matchup segment so listeners hear
-                # a clean break between games!
-                elif any(k in seg_name for k in ("_matchup_", "_playoff_wb_", "_playoff_consol", "_losers_bracket")):
-                    if seg_idx < len(segments) - 1:
-                        game_bumper_after_indices.append(len(tts_chunks) - 1)
+            transcript_txt = "\n\n".join(text for _, text in segments if text.strip())
+            tts_chunks = _map_segments_to_chunks_and_chapters(segments)
 
         if not tts_chunks:
             raise RuntimeError("No valid `Chris:` / `Dave:` dialogue lines found to synthesize.")
@@ -2300,22 +2584,46 @@ def run_generator(
             if idx < len(tts_chunks):
                 time.sleep(2.0)
 
-    print("🎛️  Mastering episode (2-pass linear loudnorm" + (" + intro/bumpers/outro packaging" if enable_packaging else "") + ")...")
+    ep_title = format_bfl_episode_title(season, week)
+    cover_art = OUTPUT_DIR / "rss" / "cover.jpg"
+    if not cover_art.exists():
+        cover_art = OUTPUT_DIR / "rss" / "cover.png"
+    id3_tags = {
+        "title": ep_title,
+        "artist": "Beasts Football League Studio Desk (Chris & Dave)",
+        "album": f"BFL Tuesday Morning Hangover ({season})",
+        "genre": "Podcast",
+        "date": str(season),
+        "track": str(week),
+    }
+    resolved_chapters: List[dict] = []
+
+    print("🎛️  Mastering episode (2-pass linear loudnorm" + (" + intro/bumpers/outro + ID3 chapters & artwork" if enable_packaging else "") + ")...")
     _, total_audio_sec = assemble_packaged_episode(
         pcm_results,
         mp3_out,
         bumper_after_indices=bumper_after_indices,
-        game_bumper_after_indices=game_bumper_after_indices if "game_bumper_after_indices" in locals() else None,
+        game_bumper_after_indices=game_bumper_after_indices,
         enable_packaging=enable_packaging,
         pause_ms=650 if length_mode != "sample" else 450,
         bitrate="128k",
+        chapter_specs=chapter_specs or None,
+        chapters_out=resolved_chapters,
+        cover_art_path=cover_art if cover_art.exists() else None,
+        id3_tags=id3_tags,
     )
+
+    show_notes = build_episode_show_notes(payload_md, season, week, resolved_chapters)
+    try:
+        (work_dir / "chapters.json").write_text(json.dumps({"version": "1.2.0", "chapters": resolved_chapters}, indent=2), encoding="utf-8")
+        (work_dir / "show_notes.json").write_text(json.dumps(show_notes, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
     size_mb = round(mp3_out.stat().st_size / (1024 * 1024), 2)
     mins, secs = int(total_audio_sec // 60), int(total_audio_sec % 60)
-    print(f"\n🎉 DONE! Mastered MP3: {mp3_out} ({mins}m {secs}s • {size_mb} MB @ 128 kbps)")
+    print(f"\n🎉 DONE! Mastered MP3: {mp3_out} ({mins}m {secs}s • {size_mb} MB @ 128 kbps • {len(resolved_chapters)} chapters)")
 
-    ep_title = format_bfl_episode_title(season, week)
     rss_info = None
     if update_rss or rss_base_url:
         rss_info = add_episode_to_rss(
@@ -2323,7 +2631,10 @@ def run_generator(
             week=week,
             audio_path=str(mp3_out),
             title=ep_title,
-            notes=f"Automated BFL Studio Desk broadcast (Chris & Dave) for Week {week}.",
+            notes=show_notes["plain_notes"],
+            notes_html=show_notes["html_notes"],
+            chapters=resolved_chapters,
+            transcript_text=transcript_txt,
             episode_type="gemini",
             base_url=rss_base_url,
         )
@@ -2335,7 +2646,7 @@ def run_generator(
             season=season,
             week_num=week,
             audio_path=str(mp3_out),
-            notes="Automated BFL Studio Desk Edition (Chris & Dave).",
+            notes=show_notes["discord_notes"],
             update_rss=False,
             title_override=ep_title,
             edition_label="BFL Studio Desk",
@@ -2347,6 +2658,8 @@ def run_generator(
         "mp3_path": str(mp3_out),
         "duration_sec": round(total_audio_sec, 1),
         "size_mb": size_mb,
+        "chapters": resolved_chapters,
+        "show_notes": show_notes,
         "rss": rss_info,
     }
 

@@ -84,12 +84,16 @@ def publish_notebook_audio(
         cmd_compress = [
             "ffmpeg", "-y",
             "-i", audio_path,
+            "-map", "0:a",
+            "-map_metadata", "0",
+            "-map_chapters", "0",
             "-ac", "1",
         ]
         if chosen_kbps < 32:
             cmd_compress.extend(["-ar", "22050"])
         cmd_compress.extend([
             "-c:a", "libmp3lame", "-b:a", bitrate_str,
+            "-id3v2_version", "3",
             compressed_audio_path,
         ])
         subprocess.run(cmd_compress, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -113,9 +117,11 @@ def publish_notebook_audio(
         eff_rss_url = rss_feed_url or (rss_info["feed_url"] if rss_info else "")
         rss_line = ""
         if eff_rss_url and "example.com" not in eff_rss_url:
-            rss_line = f"📡 **Apple Podcasts / Spotify Private RSS:** {eff_rss_url}\n\n"
+            rss_line = f"📡 **Private Podcast RSS (Apple Podcasts / YouTube Music / Pocket Casts):** {eff_rss_url}\n\n"
         banner_head = title_override.upper() if title_override else f"BFL TUESDAY MORNING HANGOVER ({edition_label.upper()} EDITION)"
         content_body = f"🏆 **{banner_head}**\n\n⏱️ **Duration:** `{mins}m {secs}s`\n\n{notes_str}{rss_line}🎧 Listen to the Week {week_num} Recap below: 👇"
+        if len(content_body) > 1950:
+            content_body = content_body[:1940].rstrip() + "…"
 
         with open(compressed_audio_path, 'rb') as f_mp3:
             files = {

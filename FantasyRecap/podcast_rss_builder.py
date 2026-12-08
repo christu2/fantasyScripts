@@ -47,6 +47,8 @@ FEED_PATH = RSS_DIR / "feed.xml"
 
 ITUNES_NS = "http://www.itunes.com/dtds/podcast-1.0.dtd"
 ATOM_NS = "http://www.w3.org/2005/Atom"
+CONTENT_NS = "http://purl.org/rss/1.0/modules/content/"
+PODCAST_NS = "https://podcastindex.org/namespace/1.0"
 
 
 def _probe_duration_seconds(audio_path: Path) -> float:
@@ -74,20 +76,29 @@ def _format_itunes_duration(seconds: float) -> str:
 
 
 def _encode_hq_mp3(source_path: Path, dest_path: Path, bitrate: str = "128k") -> Path:
-    """Encodes source audio to a clean stereo/mono 128 kbps MP3 for podcast players."""
+    """
+    Copies an already-mastered MP3 directly (preserving embedded ID3v2 chapters, cover art,
+    and tags without generational re-encoding) or encodes WAV/M4A to 128 kbps MP3.
+    """
     dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if source_path.suffix.lower() == ".mp3":
+        shutil.copy2(source_path, dest_path)
+        return dest_path
     if shutil.which("ffmpeg"):
         cmd = [
             "ffmpeg", "-y",
             "-i", str(source_path),
+            "-map", "0:a",
+            "-map_metadata", "0",
+            "-map_chapters", "0",
             "-c:a", "libmp3lame",
             "-b:a", bitrate,
+            "-id3v2_version", "3",
             str(dest_path),
         ]
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if res.returncode == 0 and dest_path.exists():
             return dest_path
-    # Fallback: direct copy if already MP3 or ffmpeg unavailable
     shutil.copy2(source_path, dest_path)
     return dest_path
 
@@ -123,6 +134,8 @@ def build_rss_xml(
 
     ET.register_namespace("itunes", ITUNES_NS)
     ET.register_namespace("atom", ATOM_NS)
+    ET.register_namespace("content", CONTENT_NS)
+    ET.register_namespace("podcast", PODCAST_NS)
 
     rss = ET.Element("rss", {"version": "2.0"})
     channel = ET.SubElement(rss, "channel")
@@ -166,7 +179,11 @@ def build_rss_xml(
     for ep in ordered:
         item = ET.SubElement(channel, "item")
         ET.SubElement(item, "title").text = ep["title"]
-        ET.SubElement(item, "description").text = ep.get("description", "")
+        desc_plain = ep.get("description", "")
+        ET.SubElement(item, "description").text = desc_plain
+        ET.SubElement(item, f"{{{ITUNES_NS}}}summary").text = desc_plain
+        if ep.get("description_html"):
+            ET.SubElement(item, f"{{{CONTENT_NS}}}encoded").text = ep["description_html"]
         guid = ET.SubElement(item, "guid", {"isPermaLink": "false"})
         guid.text = ep["guid"]
         ET.SubElement(item, "pubDate").text = ep["pub_date_rfc2822"]
@@ -184,7 +201,26 @@ def build_rss_xml(
         ET.SubElement(item, f"{{{ITUNES_NS}}}duration").text = _format_itunes_duration(ep.get("duration_sec", 0))
         ET.SubElement(item, f"{{{ITUNES_NS}}}season").text = str(ep.get("season", 2026))
         ET.SubElement(item, f"{{{ITUNES_NS}}}episode").text = str(ep.get("week", 1))
+        ET.SubElement(item, f"{{{ITUNES_NS}}}episodeType").text = str(ep.get("episode_type_itunes", "full"))
         ET.SubElement(item, f"{{{ITUNES_NS}}}explicit").text = "true"
+        if ep.get("chapters_filename"):
+            ET.SubElement(
+                item,
+                f"{{{PODCAST_NS}}}chapters",
+                {
+                    "url": f"{clean_base}/episodes/{ep['chapters_filename']}",
+                    "type": "application/json+chapters",
+                },
+            )
+        if ep.get("transcript_filename"):
+            ET.SubElement(
+                item,
+                f"{{{PODCAST_NS}}}transcript",
+                {
+                    "url": f"{clean_base}/episodes/{ep['transcript_filename']}",
+                    "type": "text/plain",
+                },
+            )
 
     raw_bytes = ET.tostring(rss, encoding="utf-8", xml_declaration=True)
     pretty = minidom.parseString(raw_bytes).toprettyxml(indent="  ", encoding="utf-8")
@@ -258,9 +294,11 @@ def sync_rss_to_gcs(
     bucket: str,
     *,
     mp3_filename: str = "",
+    chapters_filename: str = "",
+    transcript_filename: str = "",
     credentials_path: str = "",
 ) -> dict:
-    """Uploads the new MP3 (if specified) and updated `feed.xml` to a Google Cloud Storage bucket."""
+    """Uploads the new MP3, Podcasting 2.0 chapters/transcript sidecars, and updated `feed.xml` to GCS."""
     uploaded = {}
     if mp3_filename:
         mp3_local = rss_dir / "episodes" / mp3_filename
@@ -270,6 +308,28 @@ def sync_rss_to_gcs(
                 bucket,
                 f"episodes/{mp3_filename}",
                 content_type="audio/mpeg",
+                cache_control="public, max-age=3600",
+                credentials_path=credentials_path,
+            )
+    if chapters_filename:
+        ch_local = rss_dir / "episodes" / chapters_filename
+        if ch_local.exists():
+            uploaded["chapters_url"] = upload_file_to_gcs(
+                ch_local,
+                bucket,
+                f"episodes/{chapters_filename}",
+                content_type="application/json+chapters",
+                cache_control="public, max-age=3600",
+                credentials_path=credentials_path,
+            )
+    if transcript_filename:
+        tr_local = rss_dir / "episodes" / transcript_filename
+        if tr_local.exists():
+            uploaded["transcript_url"] = upload_file_to_gcs(
+                tr_local,
+                bucket,
+                f"episodes/{transcript_filename}",
+                content_type="text/plain; charset=utf-8",
                 cache_control="public, max-age=3600",
                 credentials_path=credentials_path,
             )
@@ -307,6 +367,9 @@ def add_episode_to_rss(
     *,
     title: str = "",
     notes: str = "",
+    notes_html: str = "",
+    chapters: Optional[list] = None,
+    transcript_text: str = "",
     episode_type: str = "notebooklm",
     base_url: str = "",
     gcs_bucket: str = "",
@@ -363,6 +426,27 @@ def add_episode_to_rss(
     ep_title = title or f"Week {week} ({season}) — BFL Tuesday Morning Hangover"
     ep_desc = notes or f"Beasts Football League Season {season} Week {week} recap, live swings, and playoff odds."
 
+    chapters_filename = ""
+    if chapters:
+        chapters_filename = f"chapters_{episode_type}_s{season}_w{week:02d}{rev_suffix}.json"
+        ch_payload = {
+            "version": "1.2.0",
+            "chapters": [
+                {
+                    "startTime": round(float(c.get("startTime", 0.0)), 2),
+                    "title": str(c.get("title", "")).strip(),
+                }
+                for c in chapters
+                if str(c.get("title", "")).strip()
+            ],
+        }
+        (ep_dir / chapters_filename).write_text(json.dumps(ch_payload, indent=2), encoding="utf-8")
+
+    transcript_filename = ""
+    if transcript_text and transcript_text.strip():
+        transcript_filename = f"transcript_{episode_type}_s{season}_w{week:02d}{rev_suffix}.txt"
+        (ep_dir / transcript_filename).write_text(transcript_text.strip() + "\n", encoding="utf-8")
+
     catalog = [e for e in catalog if e not in prev_matches]
     entry = {
         "guid": guid,
@@ -372,7 +456,11 @@ def add_episode_to_rss(
         "episode_type": episode_type,
         "title": ep_title,
         "description": ep_desc,
+        "description_html": notes_html or "",
         "filename": filename,
+        "chapters": chapters or [],
+        "chapters_filename": chapters_filename,
+        "transcript_filename": transcript_filename,
         "size_bytes": size_bytes,
         "duration_sec": round(dur_sec, 2),
         "pub_epoch": int(now_utc.timestamp()),
@@ -394,7 +482,13 @@ def add_episode_to_rss(
 
     gcs_uploaded = False
     if eff_bucket:
-        sync_rss_to_gcs(rss_dir, eff_bucket, mp3_filename=filename)
+        sync_rss_to_gcs(
+            rss_dir,
+            eff_bucket,
+            mp3_filename=filename,
+            chapters_filename=chapters_filename,
+            transcript_filename=transcript_filename,
+        )
         gcs_uploaded = True
 
     return {

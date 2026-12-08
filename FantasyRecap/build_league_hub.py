@@ -239,23 +239,47 @@ def export_history_and_drafts(db_path: Path = DB_PATH) -> dict:
 
 
 def fetch_rss_episodes(rss_url: str = DEFAULT_RSS_URL) -> List[dict]:
-    """Parses live GCS Apple Podcasts RSS feed for the embedded Podcast Studio tab."""
+    """Parses live GCS Podcast RSS feed (including Podcasting 2.0 chapters & transcripts) for the Hub Podcast tab."""
     episodes = []
     try:
         import requests
         r = requests.get(rss_url, timeout=8)
         if r.status_code == 200:
             root = ET.fromstring(r.text)
+            pod_ns = "https://podcastindex.org/namespace/1.0"
             for item in root.findall("./channel/item"):
                 enc = item.find("enclosure")
                 audio_url = enc.attrib.get("url", "") if enc is not None else ""
                 dur_el = item.find("{http://www.itunes.com/dtds/podcast-1.0.dtd}duration")
+                ch_el = item.find(f"{{{pod_ns}}}chapters")
+                tr_el = item.find(f"{{{pod_ns}}}transcript")
+                chapters = []
+                if ch_el is not None and ch_el.attrib.get("url"):
+                    try:
+                        cr = requests.get(ch_el.attrib["url"], timeout=6)
+                        if cr.status_code == 200:
+                            c_data = cr.json()
+                            chapters = [
+                                {
+                                    "startTime": round(float(c.get("startTime", 0.0)), 2),
+                                    "title": str(c.get("title", "")).strip(),
+                                }
+                                for c in (c_data.get("chapters") or [])
+                                if str(c.get("title", "")).strip()
+                            ]
+                    except Exception:
+                        chapters = []
+                raw_desc = (item.findtext("description") or "").strip()
+                summary = raw_desc.split("\n\nCHAPTERS")[0].strip() if "\n\nCHAPTERS" in raw_desc else raw_desc
                 episodes.append({
                     "title": (item.findtext("title") or "").strip(),
-                    "description": (item.findtext("description") or "").strip(),
+                    "description": raw_desc,
+                    "summary": summary,
                     "pub_date": (item.findtext("pubDate") or "").strip(),
                     "duration": (dur_el.text or "").strip() if dur_el is not None else "",
                     "audio_url": audio_url,
+                    "chapters": chapters,
+                    "transcript_url": tr_el.attrib.get("url", "") if tr_el is not None else "",
                 })
     except Exception as exc:
         print(f"⚠️ Could not fetch RSS feed ({rss_url}): {exc}")

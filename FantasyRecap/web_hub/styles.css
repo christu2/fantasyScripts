@@ -430,7 +430,20 @@ body {
 }
 .ep-title { font-weight: 700; font-size: 0.94rem; margin-bottom: 4px; }
 .ep-meta { font-size: 0.76rem; color: var(--muted); margin-bottom: 8px; }
+.ep-summary { font-size: 0.82rem; color: var(--text); line-height: 1.45; margin: 0 0 10px 0; opacity: 0.92; }
 .ep-card audio { width: 100%; height: 36px; }
+.ep-chapters { margin-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.08); padding-top: 8px; }
+.ep-chapters > summary { cursor: pointer; font-size: 0.78rem; font-weight: 600; color: var(--accent); user-select: none; }
+.ep-chapter-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.ch-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+  padding: 5px 9px; font-size: 0.75rem; color: var(--text); cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.ch-btn:hover { border-color: var(--accent); background: rgba(56, 189, 248, 0.12); }
+.ch-ts { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 700; color: var(--gold); }
+.ch-label { text-align: left; }
 .award-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px; }
 .award-title { font-weight: 700; color: var(--gold); font-size: 0.9rem; }
 .award-body { font-size: 0.85rem; color: var(--text); }

@@ -2028,16 +2028,60 @@ function renderPodcastAndAwards() {
     if (!eps.length) {
       pList.innerHTML = `<p class="muted">No episodes published yet.</p>`;
     } else {
-      pList.innerHTML = eps.map(e => {
+      const fmtTs = (secs) => {
+        const t = Math.max(0, Math.round(Number(secs) || 0));
+        const h = Math.floor(t / 3600);
+        const m = Math.floor((t % 3600) / 60);
+        const s = t % 60;
+        return h > 0
+          ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
+          : `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+      };
+      pList.innerHTML = eps.map((e, epIdx) => {
         const audioSrc = safeUrl(e.audio_url);
+        const summaryTxt = (e.summary || "").trim();
+        const showSummary = summaryTxt && !summaryTxt.startsWith("Automated BFL Studio Desk broadcast");
+        const chs = Array.isArray(e.chapters) ? e.chapters : [];
+        const chaptersHtml = chs.length
+          ? `<details class="ep-chapters"${epIdx === 0 ? " open" : ""}>
+              <summary>Chapters (${chs.length}) — click any timestamp to jump</summary>
+              <div class="ep-chapter-grid">
+                ${chs.map(ch => `
+                  <button type="button" class="ch-btn" data-ep="${epIdx}" data-start="${Number(ch.startTime) || 0}">
+                    <span class="ch-ts">${esc(fmtTs(ch.startTime))}</span>
+                    <span class="ch-label">${esc(ch.title)}</span>
+                  </button>
+                `).join("")}
+              </div>
+            </details>`
+          : "";
         return `
         <div class="ep-card">
           <div class="ep-title">${esc(e.title)}</div>
           <div class="ep-meta">${esc(e.pub_date)}${e.duration ? ` &bull; ${esc(e.duration)}` : ""}</div>
-          ${audioSrc ? `<audio controls preload="none" src="${esc(audioSrc)}"></audio>` : `<p class="muted small">Audio unavailable</p>`}
+          ${showSummary ? `<p class="ep-summary">${esc(summaryTxt)}</p>` : ""}
+          ${audioSrc ? `<audio id="epAudio-${epIdx}" controls preload="none" src="${esc(audioSrc)}"></audio>` : `<p class="muted small">Audio unavailable</p>`}
+          ${chaptersHtml}
         </div>
       `;
       }).join("");
+      pList.querySelectorAll(".ch-btn").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const audioEl = document.getElementById(`epAudio-${btn.dataset.ep}`);
+          if (!audioEl) return;
+          const targetSec = Math.max(0, Number(btn.dataset.start) || 0);
+          const seekAndPlay = () => {
+            try { audioEl.currentTime = targetSec; } catch (_) {}
+            audioEl.play().catch(() => {});
+          };
+          if (audioEl.readyState >= 1) {
+            seekAndPlay();
+          } else {
+            audioEl.addEventListener("loadedmetadata", seekAndPlay, { once: true });
+            audioEl.load();
+          }
+        });
+      });
     }
   }
 
