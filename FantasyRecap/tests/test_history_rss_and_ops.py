@@ -706,6 +706,129 @@ class TestProcessLockAndRSSBuilder(unittest.TestCase):
             self.assertFalse(_ops_cooldown_allows("ESPN 403", 3600, cd_file))
             self.assertTrue(_ops_cooldown_allows("ESPN 403", 0, cd_file))
 
+    def test_live_desk_dst_kickoff_race_micro_lead_changes_and_playoff_relevance(self):
+        from unittest.mock import patch
+        from FantasyRecap import live_game_desk_daemon as lgd
+        from FantasyRecap.live_win_probability_monitor import calculate_matchup_win_probability
+
+        # 1. Win probability MUST NOT spike when ESPN Fantasy credits D/ST +10.0 while status is still PRE
+        pre_away = [{"name": "Bills D/ST", "pos_id": 16, "baseline_proj": 7.5, "current_score": 0.0, "game_status": "PRE", "pct_remaining": 1.0}]
+        pre_home = [{"name": "Star WR", "pos_id": 3, "baseline_proj": 12.0, "current_score": 10.0, "game_status": "FINAL", "pct_remaining": 0.0}]
+        p0_a, _, exp0_a, _ = calculate_matchup_win_probability(pre_away, pre_home, 0.0, 10.0)
+        race_away = [{"name": "Bills D/ST", "pos_id": 16, "baseline_proj": 7.5, "current_score": 10.0, "game_status": "PRE", "pct_remaining": 1.0}]
+        p1_a, _, exp1_a, _ = calculate_matchup_win_probability(race_away, pre_home, 10.0, 10.0)
+        self.assertAlmostEqual(exp0_a, exp1_a, places=2)
+        self.assertAlmostEqual(p0_a, p1_a, places=4)
+
+        # 2. D/ST 0.0 -> 10.0 when scoreboard ALREADY flipped IN_PROGRESS (0.98 rem) is still detected as kickoff bonus
+        prev_m = {
+            "away_owner": "Alex", "home_owner": "Shawn",
+            "away_starters": [{"name": "Bills D/ST", "pos_id": 16, "pos": "D/ST", "current_score": 0.0, "game_status": "IN_PROGRESS", "pct_remaining": 0.99}],
+            "home_starters": [],
+        }
+        curr_m = {
+            "away_owner": "Alex", "home_owner": "Shawn",
+            "away_starters": [{"name": "Bills D/ST", "pos_id": 16, "pos": "D/ST", "current_score": 10.0, "game_status": "IN_PROGRESS", "pct_remaining": 0.97}],
+            "home_starters": [],
+        }
+        cush = lgd._dst_kickoff_cushion_jump(prev_m, curr_m)
+        self.assertEqual(cush["away"], 10.0)
+        cat, delta = lgd._find_swing_catalyst_player(prev_m, curr_m, min_delta=0.5, target_side="AWAY")
+        self.assertEqual(cat, "")
+        self.assertEqual(delta, 0.0)
+
+        # 3. Playoff & Losers Bracket Championship relevance (Week 16 & Week 17)
+        wk16_raw = {
+            "schedule": [
+                {"id": 122, "matchupPeriodId": 16, "playoffTierType": "WINNERS_BRACKET", "away": {"teamId": 1, "totalPoints": 100.0}, "home": {"teamId": 2, "totalPoints": 90.0}},
+                {"id": 123, "matchupPeriodId": 16, "playoffTierType": "WINNERS_BRACKET", "away": {"teamId": 3, "totalPoints": 80.0}, "home": {"teamId": 4, "totalPoints": 110.0}},
+                {"id": 124, "matchupPeriodId": 16, "playoffTierType": "WINNERS_CONSOLATION_LADDER", "away": {"teamId": 5, "totalPoints": 70.0}, "home": {"teamId": 6, "totalPoints": 75.0}},
+                {"id": 126, "matchupPeriodId": 16, "playoffTierType": "LOSERS_CONSOLATION_LADDER", "away": {"teamId": 8, "totalPoints": 88.0}, "home": {"teamId": 10, "totalPoints": 94.0}},
+                {"id": 127, "matchupPeriodId": 16, "playoffTierType": "LOSERS_CONSOLATION_LADDER", "away": {"teamId": 9, "totalPoints": 78.0}, "home": {"teamId": 12, "totalPoints": 63.0}},
+                {"id": 128, "matchupPeriodId": 16, "playoffTierType": "LOSERS_CONSOLATION_LADDER", "away": {"teamId": 11, "totalPoints": 92.0}, "home": {"teamId": 14, "totalPoints": 100.0}},
+                {"id": 129, "matchupPeriodId": 16, "playoffTierType": "LOSERS_CONSOLATION_LADDER", "away": {"teamId": 13, "totalPoints": 98.0}, "home": {"teamId": 16, "totalPoints": 106.0}},
+                # Week 17 games
+                {"id": 131, "matchupPeriodId": 17, "playoffTierType": "WINNERS_BRACKET", "away": {"teamId": 1}, "home": {"teamId": 4}},
+                {"id": 132, "matchupPeriodId": 17, "playoffTierType": "WINNERS_CONSOLATION_LADDER", "away": {"teamId": 2}, "home": {"teamId": 3}},
+                {"id": 133, "matchupPeriodId": 17, "playoffTierType": "WINNERS_CONSOLATION_LADDER", "away": {"teamId": 5}, "home": {"teamId": 6}},
+                {"id": 135, "matchupPeriodId": 17, "playoffTierType": "LOSERS_CONSOLATION_LADDER", "away": {"teamId": 9}, "home": {"teamId": 10}},
+                {"id": 136, "matchupPeriodId": 17, "playoffTierType": "LOSERS_CONSOLATION_LADDER", "away": {"teamId": 8}, "home": {"teamId": 14}},
+                {"id": 137, "matchupPeriodId": 17, "playoffTierType": "LOSERS_CONSOLATION_LADDER", "away": {"teamId": 11}, "home": {"teamId": 12}},
+            ]
+        }
+        rel16 = lgd.compute_matchup_alert_relevance(wk16_raw, 16, 2026)
+        self.assertTrue(rel16["122"][0])   # Winners Semifinal
+        self.assertFalse(rel16["124"][0])  # 5th-place consolation
+        self.assertTrue(rel16["126"][0])   # Losers Semifinal #1
+        self.assertTrue(rel16["127"][0])   # Losers Semifinal #2
+        self.assertFalse(rel16["128"][0])  # Bottom Losers placement
+        self.assertFalse(rel16["129"][0])  # Bottom Losers placement
+
+        rel17 = lgd.compute_matchup_alert_relevance(wk16_raw, 17, 2026)
+        self.assertTrue(rel17["131"][0])   # Super Bowl Championship
+        self.assertTrue(rel17["132"][0])   # 3rd-Place Cash Payout (Wk16 WB losers 2 & 3)
+        self.assertFalse(rel17["133"][0])  # 5th-Place meaningless game
+        self.assertTrue(rel17["135"][0])   # Losers Bracket Championship (#1 draft choice)
+        self.assertFalse(rel17["136"][0])  # 10th-place game
+        self.assertFalse(rel17["137"][0])  # 12th-place game
+
+        # 4. End-to-end tick: micro 0.4-pt lead flip suppressed; real TD lead flip fires; rapid repeat suppressed
+        def _make_raw(a_pts, h_pts, dst_pts=0.0):
+            return {
+                "teams": [
+                    {"id": 1, "abbrev": "A", "name": "Team A", "owners": ["u1"]},
+                    {"id": 2, "abbrev": "B", "name": "Team B", "owners": ["u2"]},
+                ],
+                "members": [{"id": "u1", "firstName": "Alex", "lastName": "Kite"}, {"id": "u2", "firstName": "Nick", "lastName": "Christus"}],
+                "schedule": [{
+                    "id": 99, "matchupPeriodId": 13,
+                    "away": {"teamId": 1, "totalPoints": a_pts + dst_pts, "rosterForCurrentScoringPeriod": {"entries": [
+                        {"lineupSlotId": 2, "playerPoolEntry": {"appliedStatTotal": a_pts, "player": {"id": 100, "fullName": "Star RB", "defaultPositionId": 2, "proTeamId": 1, "injuryStatus": "ACTIVE", "stats": [{"statSourceId": 1, "scoringPeriodId": 13, "seasonId": 2026, "appliedTotal": 16.0}]}}},
+                        {"lineupSlotId": 16, "playerPoolEntry": {"appliedStatTotal": dst_pts, "player": {"id": 101, "fullName": "Bills D/ST", "defaultPositionId": 16, "proTeamId": 2, "injuryStatus": "ACTIVE", "stats": [{"statSourceId": 1, "scoringPeriodId": 13, "seasonId": 2026, "appliedTotal": 7.5}]}}},
+                    ]}},
+                    "home": {"teamId": 2, "totalPoints": h_pts, "rosterForCurrentScoringPeriod": {"entries": [
+                        {"lineupSlotId": 2, "playerPoolEntry": {"appliedStatTotal": h_pts, "player": {"id": 200, "fullName": "Home RB", "defaultPositionId": 2, "proTeamId": 3, "injuryStatus": "ACTIVE", "stats": [{"statSourceId": 1, "scoringPeriodId": 13, "seasonId": 2026, "appliedTotal": 16.0}]}}},
+                    ]}},
+                }],
+            }
+
+        posted = []
+        with tempfile.TemporaryDirectory() as td:
+            tmp_state = Path(td)
+            with (
+                patch.object(lgd, "STATE_DIR", tmp_state),
+                patch.object(lgd, "fetch_nfl_scoreboard", return_value={"events": []}),
+                patch.object(lgd, "fetch_pro_team_schedules", return_value={}),
+                patch.object(lgd, "post_live_desk_embed", side_effect=lambda **kw: posted.append(kw)),
+            ):
+                # Tick 1 (baseline): Home leads 50.0 to 49.5
+                with patch.object(lgd, "fetch_espn_week_data", return_value=_make_raw(49.5, 50.0, 0.0)):
+                    lgd.run_live_desk_tick(2026, 13)
+                # Tick 2 (micro +0.9 pt flip -> 50.4 vs 50.0, margin 0.4): MUST BE SUPPRESSED
+                with patch.object(lgd, "fetch_espn_week_data", return_value=_make_raw(50.4, 50.0, 0.0)):
+                    lgd.run_live_desk_tick(2026, 13)
+                self.assertEqual(len(posted), 0)
+                # Tick 3 (real +6.5 pt TD by Home -> 50.4 vs 56.5, margin 6.1): MUST FIRE
+                with patch.object(lgd, "fetch_espn_week_data", return_value=_make_raw(50.4, 56.5, 0.0)):
+                    lgd.run_live_desk_tick(2026, 13)
+                self.assertEqual(len(posted), 1)
+                # Tick 4 (immediate back-to-back TD by Away 60s later -> 59.4 vs 56.5): SUPPRESSED BY 15-MIN COOLDOWN
+                with patch.object(lgd, "fetch_espn_week_data", return_value=_make_raw(59.4, 56.5, 0.0)):
+                    lgd.run_live_desk_tick(2026, 13)
+                self.assertEqual(len(posted), 1)
+                # Tick 5 (D/ST +10.0 kickoff bonus flips lead after cooldown cleared): MUST BE SUPPRESSED
+                st_file = tmp_state / "state_2026_week_13.json"
+                st_data = json.loads(st_file.read_text(encoding="utf-8"))
+                st_data["99"]["last_lead_alert_time"] = 0
+                st_data["99"]["last_alert_time"] = 0
+                st_data["99"]["leader"] = "Team B"
+                st_data["99"]["away_score"] = 59.4
+                st_data["99"]["home_score"] = 62.0
+                st_file.write_text(json.dumps(st_data), encoding="utf-8")
+                with patch.object(lgd, "fetch_espn_week_data", return_value=_make_raw(59.4, 62.0, 10.0)):
+                    lgd.run_live_desk_tick(2026, 13)
+                self.assertEqual(len(posted), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

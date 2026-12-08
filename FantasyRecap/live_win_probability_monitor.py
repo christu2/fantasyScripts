@@ -79,7 +79,14 @@ def calculate_matchup_win_probability(away_starters: list, home_starters: list, 
                     rem_exp += (base_proj * pct_rem)
                 rem_var += ((std_dev ** 2) * pct_rem)
             else:  # PRE
-                rem_exp += base_proj
+                if pos_id == 16 and curr_score > 0.0:
+                    # ESPN Fantasy occasionally credits the +10.0 D/ST kickoff starting bonus
+                    # a tick before the NFL scoreboard flips status from PRE -> IN_PROGRESS.
+                    # Subtract the unearned cushion so win probability never spikes at kickoff.
+                    unearned_cushion = max(0.0, min(10.0, curr_score))
+                    rem_exp += base_proj - unearned_cushion
+                else:
+                    rem_exp += base_proj
                 rem_var += (std_dev ** 2)
         return rem_exp, rem_var
 

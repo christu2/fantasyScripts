@@ -61,6 +61,13 @@ NUCLEAR_THRESHOLDS = {
     16: (22.0, 12.0),  # D/ST: 22+ pts and +12 over proj (multi-TD defensive clinic)
 }
 
+# Anti-spam & high-signal thresholds for Lead Change alerts
+LEAD_CHANGE_HARD_COOLDOWN_SEC = 900    # Hard 15-min floor between alerts in the same matchup
+LEAD_CHANGE_SOFT_COOLDOWN_SEC = 1500   # 25-min cooldown unless a TD-sized swing (>= 6 pts) occurs
+LEAD_CHANGE_MIN_MARGIN = 2.0           # Suppress razor-thin < 2-pt micro-seesaws
+LEAD_CHANGE_MIN_CATALYST_DELTA = 2.0   # Suppress tiny 0.4–1.9 pt yardage nudges
+LEAD_CHANGE_MIN_HIGH_SCORE = 35.0      # Suppress early-1Q low-score ping-pong unless a TD hits
+
 
 def _pick_live_copy(seed_key: str, variants: list) -> str:
     """Deterministically picks a varied broadcast line per event so alerts never feel robotic."""
@@ -324,10 +331,41 @@ def parse_live_matchup_state(raw_data, week_num: int, season: int = int(CONFIG_Y
 
     return state
 
+def _dst_kickoff_bonus_amount(prev_s: dict, curr_s: dict) -> float:
+    """
+    Returns how many points of a D/ST's tick-over-tick jump are purely ESPN's automatic
+    +10.0 kickoff starting bonus (0 PA / <100 YA).
+    Handles BOTH directions of the 1-tick race between ESPN's NFL scoreboard clock and
+    ESPN Fantasy scoring:
+      - PRE (0.0) -> IN_PROGRESS (10.0)
+      - IN_PROGRESS (0.0, early Q1 pct_rem >= 0.80) -> IN_PROGRESS (10.0)
+      - PRE (0.0) -> PRE (10.0) (fantasy credited +10 before scoreboard flipped)
+    """
+    is_dst = (curr_s.get('pos_id') == 16 or curr_s.get('pos') == 'D/ST')
+    if not is_dst:
+        return 0.0
+    prev_pts = float(prev_s.get('current_score', 0.0) or 0.0)
+    curr_pts = float(curr_s.get('current_score', 0.0) or 0.0)
+    if prev_pts > 0.0 or curr_pts <= 0.0:
+        return 0.0
+    prev_status = prev_s.get('game_status', 'PRE')
+    curr_status = curr_s.get('game_status', 'PRE')
+    prev_pct_rem = float(prev_s.get('pct_remaining', 1.0) or 0.0)
+    curr_pct_rem = float(curr_s.get('pct_remaining', 1.0) or 0.0)
+    if (
+        prev_status == 'PRE'
+        or curr_status == 'PRE'
+        or prev_pct_rem >= 0.80
+        or curr_pct_rem >= 0.80
+    ):
+        return min(10.0, curr_pts)
+    return 0.0
+
+
 def _dst_kickoff_cushion_jump(prev_match: dict, curr_match: dict) -> dict:
     """
-    Computes how many points on each side came strictly from a D/ST transitioning from
-    PRE (0.0 pts) to IN_PROGRESS (+10.0 starting bonus), so kickoff never fakes a score jump.
+    Computes how many points on each side came strictly from a D/ST receiving its
+    automatic +10.0 kickoff starting bonus, so kickoff never fakes a score jump.
     """
     prev_map = {
         s['name']: s
@@ -336,12 +374,8 @@ def _dst_kickoff_cushion_jump(prev_match: dict, curr_match: dict) -> dict:
     cushion = {'away': 0.0, 'home': 0.0}
     for key, starters_key in [('away', 'away_starters'), ('home', 'home_starters')]:
         for s in curr_match.get(starters_key, []):
-            if s.get('pos_id') == 16 or s.get('pos') == 'D/ST':
-                ps = prev_map.get(s['name'], {})
-                if ps.get('game_status', 'PRE') == 'PRE' and float(ps.get('current_score', 0.0)) == 0.0:
-                    curr_pts = float(s.get('current_score', 0.0))
-                    if s.get('game_status') == 'IN_PROGRESS' and curr_pts > 0.0:
-                        cushion[key] += min(10.0, curr_pts)
+            ps = prev_map.get(s['name'], {})
+            cushion[key] += _dst_kickoff_bonus_amount(ps, s)
     return cushion
 
 
@@ -349,13 +383,12 @@ def _find_swing_catalyst_player(prev_match: dict, curr_match: dict, min_delta: f
     """
     Identifies the exact active player whose scoring jump catalyzed a probability shockwave or lead change.
     Returns (catalyst_str, best_delta). Ignores players whose games were already FINAL in prev_match,
-    and excludes a D/ST's automatic +10.0 kickoff starting bonus when transitioning from PRE -> IN_PROGRESS.
+    and excludes a D/ST's automatic +10.0 kickoff starting bonus regardless of scoreboard/scoring clock race.
     """
-    prev_scores = {}
-    prev_status = {}
-    for s in prev_match.get('away_starters', []) + prev_match.get('home_starters', []):
-        prev_scores[s['name']] = float(s.get('current_score', 0.0))
-        prev_status[s['name']] = s.get('game_status', 'PRE')
+    prev_map = {
+        s['name']: s
+        for s in prev_match.get('away_starters', []) + prev_match.get('home_starters', [])
+    }
 
     best_delta = 0.0
     catalyst_str = ""
@@ -369,20 +402,211 @@ def _find_swing_catalyst_player(prev_match: dict, curr_match: dict, min_delta: f
         owner = curr_match.get(owner_key, 'Manager')
         for s in curr_match.get(side_key, []):
             pname = s['name']
+            prev_s = prev_map.get(pname, {})
             # Do not attribute live swings to players whose games were already FINAL in the baseline snapshot
-            if prev_status.get(pname) == 'FINAL' and s.get('game_status') == 'FINAL':
+            if prev_s.get('game_status', 'PRE') == 'FINAL' and s.get('game_status') == 'FINAL':
                 continue
             curr_pts = float(s.get('current_score', 0.0))
-            prev_pts = prev_scores.get(pname, curr_pts)
-            is_dst = (s.get('pos_id') == 16 or s.get('pos') == 'D/ST')
-            if is_dst and prev_status.get(pname) == 'PRE' and prev_pts == 0.0 and s.get('game_status') == 'IN_PROGRESS' and curr_pts > 0.0:
+            prev_pts = float(prev_s.get('current_score', curr_pts)) if prev_s else curr_pts
+            dst_bonus = _dst_kickoff_bonus_amount(prev_s, s)
+            if dst_bonus > 0.0:
                 # Discount the automatic +10.0 kickoff bonus; only attribute actual net positive points above 10
-                prev_pts = min(10.0, curr_pts)
+                prev_pts = max(prev_pts, dst_bonus)
             delta = round(curr_pts - prev_pts, 2)
             if delta > best_delta and delta >= min_delta:
                 best_delta = delta
                 catalyst_str = format_catalyst_phrase(pname, s.get('pos', 'FLEX'), owner, delta, curr_pts)
     return catalyst_str, best_delta
+
+
+def _compute_regular_season_contender_ids(raw_data: dict, week_num: int, season: int) -> set:
+    """
+    Returns the set of team IDs still mathematically alive for / competing in the playoffs
+    entering `week_num` (playoff_pct > 0.0). Cached per (season, week) in `STATE_DIR` so
+    60-second ticks never re-run Monte Carlo simulations.
+    """
+    teams_list = raw_data.get("teams") or []
+    all_ids = {t.get("id") for t in teams_list if t.get("id") is not None}
+    if len(all_ids) < 8:
+        # Synthetic small fixture (e.g., unit test) — treat all teams as active unless explicitly eliminated
+        return all_ids
+
+    cache_file = STATE_DIR / f"playoff_contenders_{season}_week_{week_num}.json"
+    if cache_file.exists():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            if cached.get("season") == season and cached.get("week") == week_num and isinstance(cached.get("contender_ids"), list):
+                return set(cached["contender_ids"])
+        except Exception:
+            pass
+
+    contender_ids = set()
+    try:
+        from FantasyRecap.playoff_odds_simulator import (
+            extract_live_state_from_espn,
+            run_playoff_simulation,
+        )
+        from FantasyRecap.core.manifest import load_manifest
+        completed_wk = max(0, week_num - 1)
+        teams_map, records, h2h_matrix, remaining_schedule, scoring_history = extract_live_state_from_espn(
+            raw_data, completed_through_week=completed_wk
+        )
+        if teams_map and len(teams_map) >= 12:
+            manifest = load_manifest()
+            owner_to_tid = {}
+            for tid, info in teams_map.items():
+                owner_to_tid[info["owner"]] = tid
+            sim_res = run_playoff_simulation(
+                records,
+                h2h_matrix,
+                remaining_schedule,
+                scoring_history,
+                num_sims=2500,
+                seed=season * 100 + week_num,
+            )
+            for own, stats in sim_res.items():
+                if float(stats.get("playoff_pct", 0.0)) > 0.0 and own in owner_to_tid:
+                    contender_ids.add(owner_to_tid[own])
+            if contender_ids:
+                cache_file.write_text(
+                    json.dumps(
+                        {
+                            "season": season,
+                            "week": week_num,
+                            "contender_ids": sorted(contender_ids),
+                            "generated_at": datetime.now().isoformat(timespec="seconds"),
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                return contender_ids
+    except Exception as exc:
+        print(f"⚠️ Playoff contender simulation fallback (season={season}, week={week_num}): {exc}")
+
+    # Safe mathematical fallback from ESPN team records (never falsely excludes a contender)
+    reg_weeks = 14
+    rem_games = max(0, reg_weeks - max(0, week_num - 1))
+    wins_by_tid = {}
+    div_by_tid = {}
+    for t in teams_list:
+        tid = t.get("id")
+        if tid is None:
+            continue
+        rec = (t.get("record") or {}).get("overall") or {}
+        wins_by_tid[tid] = int(rec.get("wins", 0) or 0)
+        div_by_tid[tid] = t.get("divisionId")
+    if not wins_by_tid:
+        return all_ids
+
+    for tid, w in wins_by_tid.items():
+        max_w = w + rem_games
+        my_div = div_by_tid.get(tid)
+        div_leader_w = max(
+            (wins_by_tid[o] for o in wins_by_tid if div_by_tid.get(o) == my_div and o != tid),
+            default=0,
+        )
+        # Can still win division OR tie for top-7 overall (conservative bound)
+        teams_strictly_ahead = sum(1 for o, ow in wins_by_tid.items() if o != tid and ow > max_w)
+        if max_w >= div_leader_w or teams_strictly_ahead < 7:
+            contender_ids.add(tid)
+    return contender_ids or all_ids
+
+
+def compute_matchup_alert_relevance(raw_data: dict, week_num: int, season: int) -> dict:
+    """
+    Determines which matchups in `week_num` are relevant for Live Game Desk Discord alerts:
+      - Regular Season Weeks 1–10: All matchups relevant.
+      - Regular Season Weeks 11–14: Only matchups where at least ONE team is still alive
+        for / competing in the playoffs (`playoff_pct > 0.0`). Eliminated-vs-eliminated
+        games are silenced (while still tracked in state JSON for the podcast & Hub).
+      - Playoffs Weeks 15–17: Only:
+          1. `WINNERS_BRACKET` (Quarterfinals Wk 15, Semifinals Wk 16, Championship Wk 17)
+          2. Week 17 3rd-Place Cash Payout Game (between the two Week 16 Semifinal losers)
+          3. Losers Bracket Championship path (`LOSERS_CONSOLATION_LADDER` top 3 ladder
+             games in Wk 15, top 2 Semis in Wk 16, top 1 Losers Championship in Wk 17)
+        Meaningless 5th/7th/10th–15th placement games are silenced.
+    Returns `{match_id_str: (is_relevant: bool, reason: str)}`.
+    """
+    schedule = raw_data.get("schedule") or []
+    week_games = [g for g in schedule if g.get("matchupPeriodId") == week_num]
+    relevance = {}
+
+    if week_num <= 10:
+        for g in week_games:
+            a, h = g.get("away") or {}, g.get("home") or {}
+            if not a or not h:
+                continue
+            mid = str(g.get("id", f"{a.get('teamId')}_{h.get('teamId')}"))
+            relevance[mid] = (True, "early_regular_season")
+        return relevance
+
+    if week_num <= 14:
+        contender_ids = _compute_regular_season_contender_ids(raw_data, week_num, season)
+        for g in week_games:
+            a, h = g.get("away") or {}, g.get("home") or {}
+            if not a or not h:
+                continue
+            mid = str(g.get("id", f"{a.get('teamId')}_{h.get('teamId')}"))
+            a_id, h_id = a.get("teamId"), h.get("teamId")
+            if a_id in contender_ids or h_id in contender_ids:
+                relevance[mid] = (True, "playoff_hunt")
+            else:
+                relevance[mid] = (False, "both_eliminated")
+        return relevance
+
+    # Playoffs (Weeks 15–17): Filter strictly to Winners Bracket, 3rd-Place Payout, and Losers Bracket Championship path
+    wk16_wb_losers = set()
+    if week_num == 17:
+        for g in schedule:
+            if g.get("matchupPeriodId") == 16 and str(g.get("playoffTierType") or "") == "WINNERS_BRACKET":
+                a, h = g.get("away") or {}, g.get("home") or {}
+                a_id, h_id = a.get("teamId"), h.get("teamId")
+                a_pts = float(a.get("totalPoints") or 0.0)
+                h_pts = float(h.get("totalPoints") or 0.0)
+                if a_id and h_id and (a_pts > 0 or h_pts > 0):
+                    wk16_wb_losers.add(a_id if a_pts < h_pts else h_id)
+
+    # Identify Losers Bracket Championship ladder slots by ascending ESPN matchup ID
+    losers_games = []
+    for g in week_games:
+        a, h = g.get("away") or {}, g.get("home") or {}
+        if not a or not h or a.get("teamId") is None or h.get("teamId") is None:
+            continue
+        tier = str(g.get("playoffTierType") or "NONE")
+        if "LOSER" in tier:
+            losers_games.append(g)
+    losers_games.sort(key=lambda g: int(g.get("id") or 999999))
+    losers_keep_count = 3 if week_num == 15 else (2 if week_num == 16 else 1)
+    relevant_losers_mids = {
+        str(g.get("id", f"{(g.get('away') or {}).get('teamId')}_{(g.get('home') or {}).get('teamId')}"))
+        for g in losers_games[:losers_keep_count]
+    }
+
+    for g in week_games:
+        a, h = g.get("away") or {}, g.get("home") or {}
+        if not a or not h or a.get("teamId") is None or h.get("teamId") is None:
+            continue
+        mid = str(g.get("id", f"{a.get('teamId')}_{h.get('teamId')}"))
+        tier = str(g.get("playoffTierType") or "NONE")
+        a_id, h_id = a.get("teamId"), h.get("teamId")
+
+        if tier == "WINNERS_BRACKET":
+            relevance[mid] = (True, "winners_bracket")
+        elif "LOSER" in tier:
+            if mid in relevant_losers_mids:
+                relevance[mid] = (True, "losers_bracket_championship")
+            else:
+                relevance[mid] = (False, "irrelevant_losers_placement")
+        elif tier == "WINNERS_CONSOLATION_LADDER":
+            if week_num == 17 and a_id in wk16_wb_losers and h_id in wk16_wb_losers:
+                relevance[mid] = (True, "third_place_cash_game")
+            else:
+                relevance[mid] = (False, "irrelevant_winners_consolation")
+        else:
+            relevance[mid] = (True, "default")
+
+    return relevance
 
 def run_live_desk_tick(season: int, week_num: int, shockwave_threshold: float = 0.25):
     """Executes a single monitoring cycle, checks for swings, nuclear games, injuries, and posts alerts."""
@@ -397,6 +621,11 @@ def run_live_desk_tick(season: int, week_num: int, shockwave_threshold: float = 
 
     raw_data = fetch_espn_week_data(ESPN_LEAGUE_ID, str(season), week_num, ESPN_S2, ESPN_SWID)
     curr_state = parse_live_matchup_state(raw_data, week_num, season=season)
+    relevance_map = compute_matchup_alert_relevance(raw_data, week_num, season)
+    for mid, c_data in curr_state.items():
+        is_rel, rel_reason = relevance_map.get(mid, (True, "default"))
+        c_data['alert_relevant'] = is_rel
+        c_data['alert_relevance_reason'] = rel_reason
 
     # Check if prev_state is from the pre-fix schema (where away_score/home_score were 0.0)
     prev_is_valid_v2 = bool(prev_state) and all(
@@ -461,7 +690,18 @@ def run_live_desk_tick(season: int, week_num: int, shockwave_threshold: float = 
             p_m = prev_state.get(mid, {})
             snap_m = window_baseline_map.get(mid, p_m)
 
-            last_alert_time = c_m.get('last_alert_time', 0)
+            if not c_m.get('alert_relevant', True):
+                log_live_desk_event(season, week_num, "SHOCKWAVE", "SUPPRESSED_IRRELEVANT_STAKES", mid, {
+                    "matchup": f"{alert['away_team']} @ {alert['home_team']}",
+                    "swing_pct": alert['swing_pct'],
+                    "reason": c_m.get('alert_relevance_reason', 'irrelevant')
+                })
+                continue
+
+            last_alert_time = max(
+                float(c_m.get('last_alert_time', 0) or 0),
+                float(c_m.get('last_lead_alert_time', 0) or 0),
+            )
             if time.time() - last_alert_time < 900:
                 log_live_desk_event(season, week_num, "SHOCKWAVE", "SUPPRESSED_COOLDOWN", mid, {
                     "matchup": f"{alert['away_team']} @ {alert['home_team']}",
@@ -479,12 +719,16 @@ def run_live_desk_tick(season: int, week_num: int, shockwave_threshold: float = 
                 catalyst, best_delta = _find_swing_catalyst_player(snap_m, c_m, min_delta=2.5)
 
             dst_cushion = _dst_kickoff_cushion_jump(snap_m, c_m)
+            tick_dst_cushion = _dst_kickoff_cushion_jump(p_m, c_m)
+            eff_away_cushion = max(dst_cushion['away'], tick_dst_cushion['away'])
+            eff_home_cushion = max(dst_cushion['home'], tick_dst_cushion['home'])
             team_score_jump = max(
-                round(c_m['away_score'] - float(snap_m.get('away_score', c_m['away_score'])) - dst_cushion['away'], 2),
-                round(c_m['home_score'] - float(snap_m.get('home_score', c_m['home_score'])) - dst_cushion['home'], 2)
+                round(c_m['away_score'] - float(snap_m.get('away_score', c_m['away_score'])) - eff_away_cushion, 2),
+                round(c_m['home_score'] - float(snap_m.get('home_score', c_m['home_score'])) - eff_home_cushion, 2)
             )
             if best_delta < 2.5 and team_score_jump < 4.0:
-                log_live_desk_event(season, week_num, "SHOCKWAVE", "SUPPRESSED_CLOCK_DRIFT", mid, {
+                suppress_reason = "SUPPRESSED_DST_KICKOFF" if (eff_away_cushion > 0 or eff_home_cushion > 0) else "SUPPRESSED_CLOCK_DRIFT"
+                log_live_desk_event(season, week_num, "SHOCKWAVE", suppress_reason, mid, {
                     "matchup": f"{alert['away_team']} @ {alert['home_team']}",
                     "swing_pct": alert['swing_pct'],
                     "team_score_jump": team_score_jump
@@ -585,6 +829,8 @@ def run_live_desk_tick(season: int, week_num: int, shockwave_threshold: float = 
         for mid, c_data in curr_state.items():
             if mid not in prev_state:
                 continue
+            if not c_data.get('alert_relevant', True):
+                continue
             p_data = prev_state[mid]
             p_leader = p_data.get('leader')
             c_leader = c_data.get('leader')
@@ -596,8 +842,14 @@ def run_live_desk_tick(season: int, week_num: int, shockwave_threshold: float = 
                 and p_leader != c_leader
             ):
                 margin = round(abs(c_data['away_score'] - c_data['home_score']), 2)
-                last_lead_ts = c_data.get('last_lead_alert_time', 0)
+                last_any_alert_ts = max(
+                    float(c_data.get('last_lead_alert_time', 0) or 0),
+                    float(c_data.get('last_alert_time', 0) or 0),
+                )
+                elapsed_since_alert = time.time() - last_any_alert_ts
                 leader_side = 'AWAY' if c_leader == c_data['away_team'] else 'HOME'
+                new_leader_score = c_data['away_score'] if leader_side == 'AWAY' else c_data['home_score']
+                trailing_score = c_data['home_score'] if leader_side == 'AWAY' else c_data['away_score']
 
                 # Find the player on the overtaking team who pushed them into the lead on this tick
                 # (or across the current drive if it was a small yardage push after a big TD)
@@ -607,22 +859,48 @@ def run_live_desk_tick(season: int, week_num: int, shockwave_threshold: float = 
                 if not catalyst:
                     catalyst, best_delta = _find_swing_catalyst_player(p_data, c_data, min_delta=0.5)
 
-                # Suppress fake lead changes caused solely by a D/ST receiving its +10.0 kickoff bonus
+                # Suppress fake lead changes caused by a D/ST receiving its automatic +10.0 kickoff bonus
                 tick_cushion = _dst_kickoff_cushion_jump(p_data, c_data)
                 side_cushion = tick_cushion['away'] if leader_side == 'AWAY' else tick_cushion['home']
-                if side_cushion > 0 and best_delta < 0.4:
+                all_starters = c_data.get('away_starters', []) + c_data.get('home_starters', [])
+                avg_pct_rem = (
+                    sum(float(s.get('pct_remaining', 0.0) or 0.0) for s in all_starters) / len(all_starters)
+                    if all_starters else 0.0
+                )
+                high_score = max(c_data['away_score'], c_data['home_score'])
+
+                if side_cushion > 0 and ((new_leader_score - side_cushion) <= trailing_score or best_delta < LEAD_CHANGE_MIN_CATALYST_DELTA):
                     log_live_desk_event(season, week_num, "LEAD_CHANGE", "SUPPRESSED_DST_KICKOFF", mid, {
                         "matchup": f"{c_data['away_team']} vs {c_data['home_team']}",
                         "new_leader": c_leader,
-                        "margin": margin
+                        "margin": margin,
+                        "dst_cushion": side_cushion
                     })
-                # Only suppress if the exact same matchup already had a Lead Change alert in the last 5 minutes (300s)
-                # AND it's a tiny yardage seesaw (< 3.0 pts), so a real comeback overtake ALWAYS fires!
-                elif time.time() - last_lead_ts < 300 and best_delta < 3.0:
+                # Hard 15-minute cooldown between alerts in the same matchup (and 25-min soft cooldown unless TD-sized)
+                elif elapsed_since_alert < LEAD_CHANGE_HARD_COOLDOWN_SEC or (
+                    elapsed_since_alert < LEAD_CHANGE_SOFT_COOLDOWN_SEC and not (best_delta >= 6.0 and margin >= 2.5)
+                ):
                     log_live_desk_event(season, week_num, "LEAD_CHANGE", "SUPPRESSED_COOLDOWN", mid, {
                         "matchup": f"{c_data['away_team']} vs {c_data['home_team']}",
                         "new_leader": c_leader,
-                        "margin": margin
+                        "margin": margin,
+                        "elapsed_sec": round(elapsed_since_alert, 1)
+                    })
+                # Suppress early-1Q low-score ping-pong & tiny 0.1–1.9 pt micro-seesaws
+                elif (
+                    (high_score < LEAD_CHANGE_MIN_HIGH_SCORE and best_delta < 6.0)
+                    or (
+                        margin < LEAD_CHANGE_MIN_MARGIN
+                        and not (best_delta >= 5.0 and margin >= 1.0)
+                        and not (avg_pct_rem <= 0.25 and best_delta >= 3.0)
+                    )
+                    or (best_delta < LEAD_CHANGE_MIN_CATALYST_DELTA and margin < 3.0)
+                ):
+                    log_live_desk_event(season, week_num, "LEAD_CHANGE", "SUPPRESSED_SMALL_SWING", mid, {
+                        "matchup": f"{c_data['away_team']} vs {c_data['home_team']}",
+                        "new_leader": c_leader,
+                        "margin": margin,
+                        "best_delta": best_delta
                     })
                 else:
                     print(f"🔄 LEAD CHANGE: {c_leader} has taken the lead over {p_leader}!")
@@ -870,12 +1148,15 @@ def post_mnf_miracle_board(season: int, week_num: int, print_only: bool = False)
     """
     raw_data = fetch_espn_week_data(ESPN_LEAGUE_ID, str(season), week_num, ESPN_S2, ESPN_SWID)
     curr_state = parse_live_matchup_state(raw_data, week_num, season=season)
+    relevance_map = compute_matchup_alert_relevance(raw_data, week_num, season)
 
     live_battles = []
     nailbiters_finished = []
     clinched_list = []
 
     for mid, m in curr_state.items():
+        if not relevance_map.get(mid, (True, "default"))[0]:
+            continue
         a_rem = [f"{s['name']} ({s.get('pos', 'FLEX')})" for s in m['away_starters'] if s['game_status'] != 'FINAL' and s['pct_remaining'] > 0]
         h_rem = [f"{s['name']} ({s.get('pos', 'FLEX')})" for s in m['home_starters'] if s['game_status'] != 'FINAL' and s['pct_remaining'] > 0]
 
