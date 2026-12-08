@@ -49,6 +49,7 @@ ITUNES_NS = "http://www.itunes.com/dtds/podcast-1.0.dtd"
 ATOM_NS = "http://www.w3.org/2005/Atom"
 CONTENT_NS = "http://purl.org/rss/1.0/modules/content/"
 PODCAST_NS = "https://podcastindex.org/namespace/1.0"
+PSC_NS = "http://podlove.org/simple-chapters"
 
 
 def _probe_duration_seconds(audio_path: Path) -> float:
@@ -64,6 +65,14 @@ def _probe_duration_seconds(audio_path: Path) -> float:
         return float(res.stdout.strip())
     except Exception:
         return 0.0
+
+
+def _format_psc_start(seconds: float) -> str:
+    """Formats seconds as Podlove Simple Chapters `HH:MM:SS` (e.g. `00:00:00`, `00:08:06`)."""
+    total = max(0, int(round(seconds)))
+    hrs, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    return f"{hrs:02d}:{mins:02d}:{secs:02d}"
 
 
 def _format_itunes_duration(seconds: float) -> str:
@@ -136,6 +145,7 @@ def build_rss_xml(
     ET.register_namespace("atom", ATOM_NS)
     ET.register_namespace("content", CONTENT_NS)
     ET.register_namespace("podcast", PODCAST_NS)
+    ET.register_namespace("psc", PSC_NS)
 
     rss = ET.Element("rss", {"version": "2.0"})
     channel = ET.SubElement(rss, "channel")
@@ -203,6 +213,20 @@ def build_rss_xml(
         ET.SubElement(item, f"{{{ITUNES_NS}}}episode").text = str(ep.get("week", 1))
         ET.SubElement(item, f"{{{ITUNES_NS}}}episodeType").text = str(ep.get("episode_type_itunes", "full"))
         ET.SubElement(item, f"{{{ITUNES_NS}}}explicit").text = "true"
+        if ep.get("chapters"):
+            psc_el = ET.SubElement(item, f"{{{PSC_NS}}}chapters", {"version": "1.2"})
+            for ch in ep["chapters"]:
+                ch_title = str(ch.get("title", "")).strip()
+                if not ch_title:
+                    continue
+                ET.SubElement(
+                    psc_el,
+                    f"{{{PSC_NS}}}chapter",
+                    {
+                        "start": _format_psc_start(float(ch.get("startTime", 0.0))),
+                        "title": ch_title,
+                    },
+                )
         if ep.get("chapters_filename"):
             ET.SubElement(
                 item,

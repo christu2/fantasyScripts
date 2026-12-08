@@ -1040,10 +1040,11 @@ class TestProcessLockAndRSSBuilder(unittest.TestCase):
                 self.assertEqual(len(probed_chs), 2)
                 self.assertEqual(probed_chs[1]["tags"]["title"], "Samran Mirza vs. rej hoxha")
 
-                # 3. Show notes + Podcasting 2.0 RSS tags (chapters + transcript + content:encoded)
+                # 3. Show notes + Podlove Simple Chapters + Podcasting 2.0 RSS tags
                 sn = build_episode_show_notes(sample_payload, 2026, 13, chapters_out)
-                self.assertIn("00:00 — Cold Open & Trade Deadline Frenzy", sn["plain_notes"])
-                self.assertIn("<li><strong>00:00</strong>", sn["html_notes"])
+                self.assertIn("(00:00) Cold Open & Trade Deadline Frenzy", sn["plain_notes"])
+                self.assertIn("(00:00) Cold Open &amp; Trade Deadline Frenzy", sn["html_notes"])
+                self.assertNotIn("<strong>00:00</strong>", sn["html_notes"])
                 self.assertLess(len(sn["discord_notes"]), 1400)
 
                 rss_res = add_episode_to_rss(
@@ -1060,6 +1061,8 @@ class TestProcessLockAndRSSBuilder(unittest.TestCase):
                     rss_dir=td_p / "rss",
                 )
                 feed_xml = Path(rss_res["feed_path"]).read_text(encoding="utf-8")
+                self.assertIn("psc:chapters", feed_xml)
+                self.assertIn('start="00:00:00"', feed_xml)
                 self.assertIn("podcast:chapters", feed_xml)
                 self.assertIn("podcast:transcript", feed_xml)
                 self.assertIn("content:encoded", feed_xml)

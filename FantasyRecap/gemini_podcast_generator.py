@@ -2164,20 +2164,22 @@ def build_episode_show_notes(
         title = str(ch.get("title", "")).strip()
         if not title:
             continue
-        ch_lines_plain.append(f"{ts} — {title}")
-        ch_lines_html.append(f"<li><strong>{ts}</strong> — {_html.escape(title)}</li>")
+        ch_lines_plain.append(f"({ts}) {title}")
+        ch_lines_html.append(f"({ts}) {_html.escape(title)}")
         ch_lines_discord.append(f"`{ts}` {title}")
 
     plain_parts = [hook]
     if ch_lines_plain:
-        plain_parts.append("CHAPTERS (TAP TO SKIP):\n" + "\n".join(ch_lines_plain))
+        plain_parts.append("Chapters:\n" + "\n".join(ch_lines_plain))
     if hub_url:
         plain_parts.append(f"Live Standings & Interactive Playoff Machine: {hub_url}")
     plain_notes = "\n\n".join(plain_parts)
 
     html_parts = [f"<p>{_html.escape(hook)}</p>"]
     if ch_lines_html:
-        html_parts.append("<h3>Chapters</h3><ul>" + "".join(ch_lines_html) + "</ul>")
+        # Clean plain-text `(MM:SS) Title` lines separated by <br/> (NO <strong> wrapping timestamps!)
+        # so Spotify, Overcast, Pocket Casts, YouTube Music, and Apple Podcasts auto-link cleanly.
+        html_parts.append("<p>Chapters:<br/>" + "<br/>".join(ch_lines_html) + "</p>")
     if hub_url:
         safe_h = _html.escape(hub_url, quote=True)
         html_parts.append(f'<p>📊 <a href="{safe_h}">BFL League Hub &amp; Interactive Playoff Machine</a></p>')
