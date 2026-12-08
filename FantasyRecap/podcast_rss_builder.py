@@ -171,8 +171,7 @@ def build_rss_xml(
         guid.text = ep["guid"]
         ET.SubElement(item, "pubDate").text = ep["pub_date_rfc2822"]
 
-        rev = int(ep.get("revision", 1) or 1)
-        ep_url = f"{clean_base}/episodes/{ep['filename']}" + (f"?v={rev}" if rev > 1 else "")
+        ep_url = f"{clean_base}/episodes/{ep['filename']}"
         ET.SubElement(
             item,
             "enclosure",
@@ -338,19 +337,8 @@ def add_episode_to_rss(
     catalog_path = rss_dir / "episodes.json"
     feed_path = rss_dir / "feed.xml"
 
-    filename = f"bfl_{episode_type}_s{season}_w{week:02d}.mp3"
-    dest_mp3 = ep_dir / filename
-    _encode_hq_mp3(src, dest_mp3, bitrate=bitrate)
-
-    dur_sec = _probe_duration_seconds(dest_mp3)
-    size_bytes = dest_mp3.stat().st_size
-    now_utc = datetime.now(timezone.utc)
-    base_guid = f"bfl-{episode_type}-{season}-week-{week}"
-
-    ep_title = title or f"Week {week} ({season}) — BFL Tuesday Morning Hangover"
-    ep_desc = notes or f"Beasts Football League Season {season} Week {week} recap, live swings, and playoff odds."
-
     catalog = load_catalog(catalog_path)
+    base_guid = f"bfl-{episode_type}-{season}-week-{week}"
     prev_matches = [
         e for e in catalog
         if (
@@ -363,6 +351,17 @@ def add_episode_to_rss(
     prev_rev = max((int(e.get("revision", 1) or 1) for e in prev_matches), default=0)
     revision = prev_rev + 1 if prev_matches else 1
     guid = f"{base_guid}-v{revision}" if revision > 1 else base_guid
+    rev_suffix = f"_v{revision}" if revision > 1 else ""
+    filename = f"bfl_{episode_type}_s{season}_w{week:02d}{rev_suffix}.mp3"
+    dest_mp3 = ep_dir / filename
+    _encode_hq_mp3(src, dest_mp3, bitrate=bitrate)
+
+    dur_sec = _probe_duration_seconds(dest_mp3)
+    size_bytes = dest_mp3.stat().st_size
+    now_utc = datetime.now(timezone.utc)
+
+    ep_title = title or f"Week {week} ({season}) — BFL Tuesday Morning Hangover"
+    ep_desc = notes or f"Beasts Football League Season {season} Week {week} recap, live swings, and playoff odds."
 
     catalog = [e for e in catalog if e not in prev_matches]
     entry = {
