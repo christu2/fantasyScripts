@@ -1804,9 +1804,16 @@ def deploy_multi_league_to_gcs(
         except Exception:
             uploaded = False
         if not uploaded:
+            from FantasyRecap.build_league_hub import _find_gcloud
+            gcloud_bin = _find_gcloud()
+            if not gcloud_bin:
+                raise FileNotFoundError(
+                    "gcloud CLI not found in PATH or standard macOS install directories "
+                    "(set GCLOUD_BIN or install google-cloud-storage SDK)"
+                )
             subprocess.run(
                 [
-                    "gcloud", "storage", "cp", str(src), f"gs://{bucket_name}/{blob_path}",
+                    gcloud_bin, "storage", "cp", str(src), f"gs://{bucket_name}/{blob_path}",
                     f"--project={project_id}",
                     f"--content-type={ctype}",
                     f"--cache-control={cctl}",

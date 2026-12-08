@@ -19,6 +19,7 @@ Usage:
 """
 
 import argparse
+import json
 import os
 import re
 import sqlite3
@@ -41,6 +42,7 @@ from FantasyRecap.core.manifest import get_espn_credentials, load_project_env
 
 load_project_env()
 
+from FantasyRecap.build_league_hub import _find_gcloud
 from FantasyRecap.core.espn_client import fetch_espn_week_data, fetch_nfl_scoreboard
 from FantasyRecap.core.ops import notify_ops
 from FantasyRecap.gemini_podcast_generator import _find_ffmpeg
@@ -191,6 +193,30 @@ def check_gcs_podcast_rss() -> CheckResult:
         return ("GCS Podcast RSS", "FAIL", str(exc)[:160])
 
 
+def check_gcs_hub_deploy() -> CheckResult:
+    gc = _find_gcloud()
+    if not gc:
+        return ("GCS Hub Deploy", "FAIL", "gcloud binary not found (Hub uploads will fail under cron PATH!)")
+    try:
+        cb = int(time.time())
+        r = requests.get(f"https://storage.googleapis.com/bfl-hub-7x9k2/hub_data.json?cb={cb}", timeout=10)
+        if r.status_code != 200:
+            return ("GCS Hub Deploy", "FAIL", f"hub_data.json returned HTTP {r.status_code}")
+        d = r.json()
+        cwk = d.get("completed_week", "?")
+        gen = str(d.get("generated_at", ""))[:19]
+        # Also verify last local hub refresh didn't fail silently
+        st_file = SCRIPT_DIR / "live_state" / "gameday_refresh_state.json"
+        if st_file.exists():
+            st = json.loads(st_file.read_text(encoding="utf-8"))
+            bad = [s for s, info in (st.get("results") or {}).items() if not info.get("ok")]
+            if bad:
+                return ("GCS Hub Deploy", "WARN", f"gcloud OK ({gc}), but last refresh failed for {bad} (live hub_data Wk {cwk}, {gen})")
+        return ("GCS Hub Deploy", "PASS", f"gcloud OK • Live Hub Wk {cwk} (generated {gen})")
+    except Exception as exc:
+        return ("GCS Hub Deploy", "FAIL", str(exc)[:160])
+
+
 def run_all_checks(*, skip_gemini: bool = False) -> List[CheckResult]:
     checks = [
         check_ffmpeg(),
@@ -200,6 +226,7 @@ def run_all_checks(*, skip_gemini: bool = False) -> List[CheckResult]:
         check_historian_bot(),
         check_cron_installed(),
         check_gcs_podcast_rss(),
+        check_gcs_hub_deploy(),
     ]
     if not skip_gemini:
         checks.insert(3, check_gemini_api())

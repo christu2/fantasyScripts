@@ -176,7 +176,20 @@ def refresh_all_leagues(
             )
         except Exception:
             pass
-    return {"ran": True, "results": results}
+
+    failed = {slug: info for slug, info in results.items() if not info.get("ok")}
+    if failed:
+        try:
+            from FantasyRecap.core.ops import notify_ops
+            err_lines = [f"• **{s}:** `{info.get('error', 'unknown error')}`" for s, info in failed.items()]
+            notify_ops(
+                f"🚨 BFL Hub Deploy Failed ({len(failed)} league{'s' if len(failed) != 1 else ''})",
+                "\n".join(err_lines),
+                level="error",
+            )
+        except Exception:
+            pass
+    return {"ran": True, "ok": not failed, "results": results}
 
 
 def main():
@@ -189,6 +202,8 @@ def main():
 
     res = refresh_all_leagues(season=args.season, slug_filter=args.slug, force=args.force, deploy=not args.no_deploy)
     print(json.dumps(res, indent=2))
+    if res.get("ran") and not res.get("ok", True):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

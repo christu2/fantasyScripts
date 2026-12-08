@@ -24,6 +24,7 @@ import sys
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 from typing import Dict, List
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -387,6 +388,32 @@ def build_hub_data(season: int, completed_week: int) -> dict:
     return hub_data
 
 
+def _find_gcloud() -> Optional[str]:
+    """
+    Locates the `gcloud` CLI binary even under stripped macOS cron `PATH` (`/usr/bin:/bin`).
+    Checks `GCLOUD_BIN` env override, `shutil.which`, and standard macOS/Linux install paths.
+    """
+    import shutil
+    env_bin = os.getenv("GCLOUD_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file() and os.access(env_bin, os.X_OK):
+        return env_bin
+    found = shutil.which("gcloud")
+    if found:
+        return found
+    candidates = [
+        "/Volumes/DevStorage/Downloads/google-cloud-sdk/bin/gcloud",
+        "/opt/homebrew/bin/gcloud",
+        "/opt/homebrew/share/google-cloud-sdk/bin/gcloud",
+        "/usr/local/bin/gcloud",
+        str(Path.home() / "google-cloud-sdk" / "bin" / "gcloud"),
+        str(Path.home() / "Downloads" / "google-cloud-sdk" / "bin" / "gcloud"),
+    ]
+    for cand in candidates:
+        if Path(cand).is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def _upload_blob_sdk_or_cli(src: Path, bucket_name: str, blob_name: str, ctype: str, cctl: str, project_id: str) -> None:
     try:
         from google.cloud import storage as gcs_storage  # type: ignore
@@ -397,9 +424,15 @@ def _upload_blob_sdk_or_cli(src: Path, bucket_name: str, blob_name: str, ctype: 
         return
     except Exception:
         pass
+    gcloud_bin = _find_gcloud()
+    if not gcloud_bin:
+        raise FileNotFoundError(
+            "gcloud CLI not found in PATH or standard macOS install directories "
+            "(set GCLOUD_BIN or install google-cloud-storage SDK)"
+        )
     subprocess.run(
         [
-            "gcloud", "storage", "cp", str(src), f"gs://{bucket_name}/{blob_name}",
+            gcloud_bin, "storage", "cp", str(src), f"gs://{bucket_name}/{blob_name}",
             f"--project={project_id}",
             f"--content-type={ctype}",
             f"--cache-control={cctl}",
