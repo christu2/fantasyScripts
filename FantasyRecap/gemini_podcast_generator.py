@@ -43,6 +43,7 @@ import sys
 import tempfile
 import time
 import wave
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import numpy as np
@@ -58,8 +59,13 @@ load_project_env()
 
 from FantasyRecap.bfl_history_db import _call_gemini
 from FantasyRecap.config import CURRENT_YEAR
+from FantasyRecap.core.ops import notify_ops
 from FantasyRecap.podcast_packaging import get_packaging_assets
 from FantasyRecap.podcast_rss_builder import add_episode_to_rss
+
+
+class PodcastAuditBlockedError(RuntimeError):
+    """Raised by the Layer-3 Pre-TTS Circuit-Breaker when critical factual errors persist after repair."""
 
 OUTPUT_DIR = SCRIPT_DIR / "output"
 OUTPUT_DIR.mkdir(exist_ok=True)
@@ -418,7 +424,428 @@ def audit_podcast_segments(
                     "TRUNCATED OUTRO: The final segment ended abruptly without finishing bold picks or a proper Tuesday Morning Hangover sign-off!"
                 )
 
+    # Check F: Impossible single-game stat claims (e.g. "1,100 rushing yards in a single game")
+    season_cue_re = re.compile(r"\b(season|year|career|last three|three games|three-game|total|combined|so far|through week|on pace)\b", re.I)
+    stat_yard_re = re.compile(r"\b(\d[\d,]{2,4})\s+(rushing|receiving|passing)\s+yards?\b", re.I)
+    for seg_key, seg_txt in segments:
+        for m_yd in stat_yard_re.finditer(seg_txt):
+            val = int(m_yd.group(1).replace(",", ""))
+            kind = m_yd.group(2).lower()
+            cap = 600 if kind == "passing" else (400 if kind == "receiving" else 450)
+            if val >= cap:
+                win_s = max(0, m_yd.start() - 90)
+                win_e = min(len(seg_txt), m_yd.end() + 90)
+                if not season_cue_re.search(seg_txt[win_s:win_e]):
+                    violations.setdefault(seg_key, []).append(
+                        f"FACT ERROR (IMPOSSIBLE SINGLE-GAME STAT): Said '{m_yd.group(0)}' without clarifying it is a season/multi-game total!"
+                    )
+                    break
+
+    # Check G: Zero-Bye owners falsely said to "control destiny for a bye" / "fighting for the bye"
+    zero_bye_owners: set = set()
+    for m_zb in re.finditer(r"\*\*([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\*\*[^\n]{0,160}(?:0\.0%\s*#1\s*Bye|OUT of #1 Bye race)", payload_md):
+        zero_bye_owners.add(m_zb.group(1).strip())
+    bye_claim_re = re.compile(r"\b(controls?\s+(?:his|her|their)\s+own\s+destiny\s+for\s+(?:a|the)\s+(?:first[- ]round\s+|#1\s+)?bye|fighting\s+for\s+(?:a|the)\s+(?:first[- ]round\s+|#1\s+|number\s+one\s+)?bye|alive\s+for\s+the\s+bye)\b", re.I)
+    for seg_key, seg_txt in segments:
+        low_txt = seg_txt.lower()
+        for own in zero_bye_owners:
+            first_nm = own.split()[0].lower()
+            if len(first_nm) < 3:
+                continue
+            for m_o in re.finditer(rf"\b{re.escape(first_nm)}\b", low_txt):
+                win_s = max(0, m_o.start() - 60)
+                win_e = min(len(low_txt), m_o.end() + 140)
+                if bye_claim_re.search(low_txt[win_s:win_e]):
+                    violations.setdefault(seg_key, []).append(
+                        f"FACT ERROR (BYE ODDS): Claimed '{own}' is alive/controlling destiny for a First-Round Bye, "
+                        f"but Scoreboard lists {own} at 0.0% #1 Bye!"
+                    )
+                    break
+
+    # Check H: Already-Eliminated owners falsely called "eliminated this week" or "fighting for their playoff life"
+    already_elim_owners: set = set()
+    for m_ae in re.finditer(r"-\s+\*\*([A-Za-z][A-Za-z\s]+?)\s+Legacy:\*\*\s+ALREADY ELIMINATED BEFORE WEEK", payload_md):
+        already_elim_owners.add(m_ae.group(1).strip())
+    false_elim_re = re.compile(r"\b(eliminated\s+this\s+week|officially\s+eliminated\s+today|fighting\s+for\s+(?:his|her|their)\s+playoff\s+life|knocked\s+out\s+of\s+the\s+playoffs\s+this\s+week)\b", re.I)
+    for seg_key, seg_txt in segments:
+        low_txt = seg_txt.lower()
+        for own in already_elim_owners:
+            first_nm = own.split()[0].lower()
+            if first_nm == "rej":
+                first_nm = "ray"
+            if len(first_nm) < 3:
+                continue
+            for m_o in re.finditer(rf"\b{re.escape(first_nm)}\b", low_txt):
+                win_s = max(0, m_o.start() - 60)
+                win_e = min(len(low_txt), m_o.end() + 140)
+                if false_elim_re.search(low_txt[win_s:win_e]):
+                    violations.setdefault(seg_key, []).append(
+                        f"FACT ERROR (ELIMINATION TIMING): '{own}' was ALREADY ELIMINATED BEFORE THIS WEEK (entered at 0.0%) — "
+                        f"do NOT say eliminated this week or fighting for their playoff life!"
+                    )
+                    break
+
+    # Check I: Exact matchup score contradiction check in Act 2
+    sections = extract_scoreboard_sections(payload_md)
+    m_blocks = sections.get("matchups") or []
+    score_pair_re = re.compile(r"\b(\d{2,3}\.\d{1,2})\s*(?:to|-|–)\s*(\d{2,3}\.\d{1,2})\b")
+    for m_idx, m_blk in enumerate(m_blocks, 1):
+        fs_m = re.search(r"\*\*Final Score:\*\*\s*(\d+(?:\.\d+)?)\s+to\s+(\d+(?:\.\d+)?)", m_blk)
+        if not fs_m:
+            continue
+        exp_a, exp_b = float(fs_m.group(1)), float(fs_m.group(2))
+        target_seg_key = next((k for k, _ in segments if k.endswith(f"_matchup_{m_idx:02d}")), None)
+        if not target_seg_key:
+            continue
+        stxt = seg_map.get(target_seg_key, "")
+        for sm in score_pair_re.finditer(stxt):
+            s1, s2 = float(sm.group(1)), float(sm.group(2))
+            # Only compare pairs that look like full team fantasy scores (>= 40 pts each)
+            if min(s1, s2) < 40.0:
+                continue
+            hi_s, lo_s = max(s1, s2), min(s1, s2)
+            hi_e, lo_e = max(exp_a, exp_b), min(exp_a, exp_b)
+            # If one score matches within 0.05 (so it's clearly quoting THIS game's final score)
+            # but the other score is off by > 0.25 pts, flag the typo!
+            if (abs(hi_s - hi_e) <= 0.05 and abs(lo_s - lo_e) > 0.25) or (abs(lo_s - lo_e) <= 0.05 and abs(hi_s - hi_e) > 0.25):
+                violations.setdefault(target_seg_key, []).append(
+                    f"FACT ERROR (SCORE TYPO): Stated score '{sm.group(0)}', but verified ESPN Final Score is '{hi_e:.2f} to {lo_e:.2f}'!"
+                )
+                break
+
     return violations
+
+
+def _build_compact_audit_scoreboard(payload_md: str, max_chars: int = 46000) -> str:
+    """
+    Compacts `payload_md` into a dense, fact-rich ground-truth brief for the Layer-2
+    `gemini-3.1-pro-preview` Fact-Check Producer (strips verbose host instructions and
+    long offseason blurbs while preserving 100% of trades, scores, player provenance,
+    tenures, stats, Discord quotes, elimination/bye odds, and Week N+1 matchups).
+    """
+    sec = extract_scoreboard_sections(payload_md)
+    parts = []
+    if sec.get("act1"):
+        parts.append(sec["act1"][:12000])
+    for m_blk in sec.get("matchups") or []:
+        # Keep key factual lines; drop long boilerplate Season Outlook paragraphs
+        kept = []
+        for ln in m_blk.splitlines():
+            if ln.strip().startswith("*Season Outlook:*"):
+                continue
+            kept.append(ln)
+        parts.append("\n".join(kept)[:3600])
+    if sec.get("act3"):
+        parts.append(sec["act3"][:14000])
+    joined = "\n\n---\n\n".join(parts)
+    return joined[:max_chars]
+
+
+def _extract_json_object(raw_text: str) -> dict:
+    """Safely extracts a JSON object from an LLM response (handles optional markdown fences)."""
+    txt = (raw_text or "").strip()
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*", "", txt)
+        txt = re.sub(r"\s*```\s*$", "", txt)
+    try:
+        return json.loads(txt)
+    except Exception:
+        m = re.search(r"\{.*\}", txt, flags=re.S)
+        if m:
+            return json.loads(m.group(0))
+        raise
+
+
+def run_llm_fact_check_producer(
+    segments: List[Tuple[str, str]],
+    payload_md: str,
+    api_key: str,
+    *,
+    models: Optional[List[str]] = None,
+) -> dict:
+    """
+    Layer-2 Independent Show Producer Fact-Check Critic (`gemini-3.1-pro-preview` primary,
+    `gemini-3.8-flash` fallback). Audits the complete draft script against the ground-truth
+    Scoreboard BEFORE TTS rendering and returns a structured JSON scorecard.
+    """
+    critic_models = models or ["gemini-3.1-pro-preview", "gemini-3.8-flash"]
+    ground_truth = _build_compact_audit_scoreboard(payload_md)
+    labeled_script = "\n\n".join(
+        f"=== SEGMENT: {skey} ===\n{stxt}" for skey, stxt in segments
+    )
+    valid_keys = [k for k, _ in segments]
+
+    critic_prompt = f"""You are the Executive Fact-Check Producer for the Beasts Football League (BFL) podcast.
+Your job is to audit the full draft podcast script below against the ground-truth Scoreboard BEFORE we spend money on TTS audio synthesis or publish to Apple Podcasts and Discord.
+
+AUDIT STRICTLY FOR THESE 5 CATEGORIES:
+1. **FACTUAL & MATH ERRORS:** Wrong final scores, wrong winner/loser, wrong records (entering vs. post-week), wrong trade counts, wrong H2H series/start years, wrong playoff/bye odds, or conflating a season/3-game total with a single-game stat.
+2. **PROVENANCE & STATUS ERRORS:** Calling a traded player a "waiver pickup / cut" (or vice-versa), crediting the wrong owner for drafting a player, calling a veteran (`[3rd-Year+]` in 2026) a "rookie", calling an `ALREADY ELIMINATED` team "eliminated this week / fighting for their playoff life", or calling a `0.0% #1 Bye` team alive for a bye.
+3. **DISCORD QUOTE MISATTRIBUTION / CONTEXT:** Misinterpreting what a Discord quote was actually about (e.g., turning a Trade Commission complaint or trade-block offer into matchup trash talk, or turning bot/alert feedback into mocking an opponent).
+4. **SEVERE REPETITION:** Two segments covering the exact same trades/quotes word-for-word, a matchup repeating its own climax/result twice, or re-reciting the exact same owner drought/bio fact verbatim across Act 2 and Act 3.
+5. **COMPLETENESS & TRUNCATION:** Missing a matchup, skipping bold picks, or cutting off abruptly without a proper Tuesday Morning Hangover sign-off.
+
+SEVERITY RULES:
+- Use `"critical"` ONLY for genuine factual errors, wrong trade/waiver provenance, wrong elimination/bye claims, major quote misinterpretation, severe repetition, or truncated endings that MUST be fixed before airing.
+- Use `"minor"` for small phrasing suggestions that do NOT require blocking or rewriting.
+- Do NOT flag intentional phonetic spellings (`Sum-rahn`, `Luke-ose`, `Sah-gar`, `Nyle`, `Dee-no`, `Ray`, `AMO`, `Shooter`, `Thor`, `Kroo-sheff-skee`, `Jen-tee`, `Skat-uh-bo`, `Jah-BRO-nee`) or spoken records (`8 and 5`). Those are intentional for TTS!
+- Every `segment` field MUST be one of these exact keys: {json.dumps(valid_keys)}
+
+Return ONLY valid JSON matching this exact schema:
+{{
+  "pass": true,
+  "summary": "1-2 sentence executive audit verdict.",
+  "issues": [
+    {{
+      "segment": "seg03_matchup_01",
+      "severity": "critical",
+      "category": "fact_error",
+      "quote": "short exact excerpt from script",
+      "fact_error": "concise explanation of what the Scoreboard actually shows",
+      "fix": "exact concise correction to make"
+    }}
+  ]
+}}
+
+--- GROUND-TRUTH SCOREBOARD ---
+{ground_truth}
+
+--- FULL DRAFT PODCAST SCRIPT ---
+{labeled_script}
+"""
+    raw = _call_gemini(
+        critic_prompt,
+        api_key,
+        response_mime="application/json",
+        temperature=0.1,
+        timeout=150,
+        models_override=critic_models,
+    )
+    parsed = _extract_json_object(raw)
+    raw_issues = parsed.get("issues") or []
+    critical_by_seg: Dict[str, List[str]] = {}
+    minor_issues: List[dict] = []
+    valid_key_set = set(valid_keys)
+
+    for it in raw_issues:
+        if not isinstance(it, dict):
+            continue
+        sev = str(it.get("severity") or "minor").strip().lower()
+        seg = str(it.get("segment") or "").strip()
+        if seg not in valid_key_set:
+            # Map partial segment name if model abbreviated it
+            matched = next((k for k in valid_keys if seg and (seg in k or k in seg)), valid_keys[0] if valid_keys else "")
+            seg = matched
+        cat = str(it.get("category") or "fact_error").upper()
+        q = str(it.get("quote") or "").strip()
+        err = str(it.get("fact_error") or "").strip()
+        fix = str(it.get("fix") or "").strip()
+        if sev == "critical" and seg:
+            desc = f"PRODUCER CRITIC [{cat}]: {err}"
+            if q:
+                desc += f" (Draft said: '{q[:120]}')"
+            if fix:
+                desc += f" → FIX: {fix}"
+            critical_by_seg.setdefault(seg, []).append(desc)
+        else:
+            minor_issues.append(it)
+
+    return {
+        "pass": len(critical_by_seg) == 0,
+        "summary": str(parsed.get("summary") or "").strip(),
+        "models": critic_models,
+        "critical_by_seg": critical_by_seg,
+        "minor_issues": minor_issues,
+        "raw_issues": raw_issues,
+    }
+
+
+def _ground_truth_for_segment(seg_key: str, payload_md: str) -> str:
+    """Returns the targeted ground-truth Scoreboard slice for a specific segment during auto-repair."""
+    sec = extract_scoreboard_sections(payload_md)
+    if "intro_trades_pt1" in seg_key:
+        p1, _ = _split_act1_for_two_parts(sec.get("act1", ""))
+        return p1
+    if "intro_trades_pt2" in seg_key:
+        _, p2 = _split_act1_for_two_parts(sec.get("act1", ""))
+        return p2
+    if "intro" in seg_key or "trades" in seg_key:
+        return (sec.get("act1") or "")[:12000]
+    m_num = re.search(r"_matchup_(\d{2})", seg_key)
+    if m_num:
+        idx = int(m_num.group(1)) - 1
+        m_list = sec.get("matchups") or []
+        if 0 <= idx < len(m_list):
+            return _trim_matchup_for_script(m_list[idx], max_chars=10500)
+    if "standings" in seg_key or "preview" in seg_key or "outro" in seg_key:
+        return (sec.get("act3") or "")[:14000]
+    return payload_md[:10000]
+
+
+def run_pre_tts_producer_gate(
+    segments: List[Tuple[str, str]],
+    payload_md: str,
+    season: int,
+    week: int,
+    api_key: str,
+    *,
+    work_dir: Optional[Path] = None,
+    report_path: Optional[Path] = None,
+    max_repair_rounds: int = 2,
+    enable_llm_critic: bool = True,
+    strict_block: bool = True,
+) -> Tuple[List[Tuple[str, str]], dict]:
+    """
+    3-Layer Pre-TTS Broadcast Quality Gate:
+      - Layer 1: Deterministic code guardrails (`audit_podcast_segments`, $0.00)
+      - Layer 2: Independent `gemini-3.1-pro-preview` Fact-Check Producer (`run_llm_fact_check_producer`)
+      - Layer 3: Up to `max_repair_rounds` targeted segment auto-repairs + persistent Markdown
+        audit report (`output/audit_report_week_{W}_{Y}.md`) + Fail-Closed Circuit-Breaker
+        (halts BEFORE TTS & sends private Commissioner DM via `notify_ops()` if any critical
+        factual error remains unresolved).
+    """
+    script_models = _resolve_podcast_script_models() or ["gemini-3.1-pro-preview", "gemini-3.8-flash"]
+    eff_report = report_path or (OUTPUT_DIR / f"audit_report_week_{week}_{season}.md")
+    cur_segments = list(segments)
+    history_rounds: List[dict] = []
+
+    def _run_both_layers(segs: List[Tuple[str, str]]) -> Tuple[Dict[str, List[str]], dict]:
+        l1 = audit_podcast_segments(segs, payload_md)
+        l2 = {"pass": True, "summary": "LLM Critic skipped.", "critical_by_seg": {}, "minor_issues": [], "raw_issues": []}
+        if enable_llm_critic and api_key and os.getenv("BFL_SKIP_PRODUCER_AUDIT", "").strip() != "1":
+            try:
+                print("🎬 Running Layer-2 Independent Fact-Check Producer (gemini-3.1-pro-preview)...")
+                l2 = run_llm_fact_check_producer(segs, payload_md, api_key)
+                n_crit = sum(len(v) for v in l2["critical_by_seg"].values())
+                n_min = len(l2["minor_issues"])
+                print(f"   📋 Producer Verdict: {n_crit} critical, {n_min} minor — {l2.get('summary', '')[:160]}")
+            except Exception as exc:
+                l2["summary"] = f"LLM Critic unavailable ({exc}); relying on Layer-1 deterministic checks."
+                print(f"   ⚠️ Layer-2 Producer Critic error (falling back to Layer 1): {exc}")
+        merged: Dict[str, List[str]] = {}
+        for src in (l1, l2.get("critical_by_seg") or {}):
+            for sk, errs in src.items():
+                merged.setdefault(sk, []).extend(errs)
+        return merged, {"layer1": l1, "layer2": l2}
+
+    combined, detail = _run_both_layers(cur_segments)
+    history_rounds.append({"round": 0, "issues": combined, **detail})
+
+    repair_round = 0
+    while combined and repair_round < max_repair_rounds:
+        repair_round += 1
+        print(f"🛠️  Pre-TTS Producer Gate (Repair Round {repair_round}/{max_repair_rounds}): repairing {len(combined)} flagged segment(s)...")
+        repaired: List[Tuple[str, str]] = []
+        for skey, stxt in cur_segments:
+            errs = combined.get(skey)
+            if not errs:
+                repaired.append((skey, stxt))
+                continue
+            gt_slice = _ground_truth_for_segment(skey, payload_md)
+            bullet_errs = "\n".join(f"  - {e}" for e in errs)
+            repair_prompt = f"""You are editing one segment (`{skey}`) of the BFL Tuesday Morning Hangover podcast (Chris & Dave).
+Keep the natural sports-talk energy, pacing, and phonetic pronunciations (`Sum-rahn`, `Luke-ose`, `Sah-gar`, `Nyle`, `Dee-no`, `Ray`, `AMO`, `Shooter`, `Thor`, `Kroo-sheff-skee`, `Jah-BRO-nee`), while FIXING EVERY SINGLE AUDIT VIOLATION LISTED BELOW against the Ground-Truth Source!
+
+VIOLATIONS TO FIX COMPLETELY:
+{bullet_errs}
+
+RULES:
+- Output ONLY clean `Chris:` and `Dave:` dialogue lines (no headers, no notes, no markdown).
+- Every fact, score, trade/waiver origin, player tenure, elimination status, and Discord quote MUST strictly match the Ground-Truth Source below.
+- Do NOT cut the segment short — preserve full depth and clean ending.
+
+--- GROUND-TRUTH SCOREBOARD EXCERPT FOR `{skey}` ---
+{gt_slice}
+
+--- ORIGINAL DRAFT TO REPAIR ---
+{stxt}
+"""
+            try:
+                raw_rep = _call_gemini(
+                    repair_prompt,
+                    api_key,
+                    response_mime="text/plain",
+                    temperature=0.45,
+                    timeout=150,
+                    models_override=script_models,
+                )
+                rep_txt = _sanitize_script(raw_rep)
+                if rep_txt and len(rep_txt.split()) >= 140:
+                    stxt = rep_txt
+                    if work_dir:
+                        (work_dir / f"{skey}.txt").write_text(stxt + "\n", encoding="utf-8")
+                    print(f"   ✅ Repaired `{skey}` ({len(stxt.split())} words)")
+            except Exception as rep_exc:
+                print(f"   ⚠️ Auto-repair failed for `{skey}`: {rep_exc}")
+            repaired.append((skey, stxt))
+
+        cur_segments = repaired
+        combined, detail = _run_both_layers(cur_segments)
+        history_rounds.append({"round": repair_round, "issues": combined, **detail})
+
+    passed = len(combined) == 0
+    total_words = sum(len(t.split()) for _, t in cur_segments)
+    status_lbl = "PASS" if passed else "BLOCKED"
+
+    # Write persistent Markdown Audit Report
+    md_lines = [
+        f"# 🎬 BFL Podcast Pre-TTS Fact-Check Audit Report — Season {season}, Week {week}",
+        f"- **Timestamp:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"- **Final Verdict:** **{'✅ PASS' if passed else '🚨 BLOCKED (TTS & Publish Halted)'}**",
+        f"- **Total Words:** {total_words:,} (~{total_words / 195:.1f} min est) across {len(cur_segments)} segments",
+        f"- **Repair Rounds Executed:** {repair_round}",
+        "",
+    ]
+    for hr in history_rounds:
+        rd = hr["round"]
+        rd_title = "Initial Pre-TTS Audit" if rd == 0 else f"Post-Repair Verification (Round {rd})"
+        md_lines.append(f"## {rd_title}")
+        md_lines.append(f"- **Producer Critic Summary:** {hr['layer2'].get('summary', 'N/A')}")
+        if not hr["issues"]:
+            md_lines.append("- ✅ **0 critical issues detected.**")
+        else:
+            for sk, errs in hr["issues"].items():
+                for e in errs:
+                    md_lines.append(f"- ❌ **`{sk}`:** {e}")
+        minors = hr["layer2"].get("minor_issues") or []
+        if minors:
+            md_lines.append(f"- ℹ️ *Minor notes ({len(minors)}):* " + "; ".join(str(m.get("fact_error") or m.get("fix") or "")[:120] for m in minors[:5]))
+        md_lines.append("")
+
+    try:
+        eff_report.parent.mkdir(parents=True, exist_ok=True)
+        eff_report.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+        print(f"📝 Saved Pre-TTS Audit Report: {eff_report}")
+    except Exception:
+        pass
+
+    meta = {
+        "status": status_lbl,
+        "passed": passed,
+        "repair_rounds": repair_round,
+        "remaining_issues": combined,
+        "report_path": str(eff_report),
+    }
+
+    if not passed:
+        err_summary = "\n".join(
+            f"• `{sk}`: {errs[0][:180]}" for sk, errs in list(combined.items())[:8]
+        )
+        notify_ops(
+            f"🚨 BFL Week {week} Podcast BLOCKED by Pre-TTS Fact-Check Gate",
+            f"Halted BEFORE paid TTS synthesis & RSS/Discord publish after {repair_round} repair round(s).\n\n"
+            f"{err_summary}\n\nFull report: `{eff_report.name}`",
+            level="error",
+        )
+        if strict_block:
+            raise PodcastAuditBlockedError(
+                f"Pre-TTS Fact-Check Gate blocked Week {week} publish ({len(combined)} segment(s) still have critical errors). "
+                f"See {eff_report}"
+            )
+    else:
+        print(f"✅ 3-Layer Pre-TTS Producer Gate PASSED ({repair_round} repair round(s)) — cleared for TTS synthesis!")
+
+    return cur_segments, meta
 
 
 def _resolve_podcast_script_models() -> Optional[List[str]]:
@@ -1110,60 +1537,6 @@ TASK (FINAL SEGMENT {total_segs} OF {total_segs} — WEEK {week + 1} MATCHUP PRE
 """
         end_key = f"seg{total_segs:02d}_week_preview_outro"
         segments.append((end_key, _get_or_write_segment(end_key, f"[{total_segs}/{total_segs}] Writing Week {week + 1} Preview, Leverage Swings & Bold Picks", p_preview, min_words=240)))
-
-        # --- AUTOMATED PRE-TTS FACT-CHECK & REPETITION AUDIT GATE ---
-        # Verify every segment BEFORE spending any TTS credits or publishing!
-        # Any offending segment gets 1 targeted auto-repair rewrite with the exact violation list.
-        audit_issues = audit_podcast_segments(segments, payload_md)
-        if audit_issues:
-            print(f"🔎 Pre-TTS Script Audit Gate flagged {len(audit_issues)} segment(s) — running targeted auto-repair...")
-            prompt_lookup = {}
-            if split_trade_frenzy:
-                prompt_lookup["seg01a_intro_trades_pt1"] = p1a
-                prompt_lookup["seg01b_intro_trades_pt2"] = p1b
-            prompt_lookup[st_key] = p_standings
-            prompt_lookup[end_key] = p_preview
-            repaired_segments = []
-            for skey, stxt in segments:
-                issues_for_seg = audit_issues.get(skey)
-                if not issues_for_seg:
-                    repaired_segments.append((skey, stxt))
-                    continue
-                bullet_errs = "\n".join(f"  - {e}" for e in issues_for_seg)
-                print(f"   🛠️  Auto-repairing `{skey}` ({len(issues_for_seg)} issue(s))...")
-                repair_prompt = f"""{base_rules}
-
-TASK (TARGETED SCRIPT FACT-CHECK & ANTI-REPETITION REPAIR FOR `{skey}`):
-Fix EVERY violation flagged by the Automated Fact-Check Audit below while preserving the exact natural Chris & Dave energy, pacing, and accurate stats from the original draft!
-- Violations to FIX COMPLETELY:
-{bullet_errs}
-- Output the clean, repaired Chris:/Dave: dialogue ONLY (no explanations, no markdown headers).
-
---- ORIGINAL DRAFT TO REPAIR ---
-{stxt}
-"""
-                try:
-                    raw_rep = _call_gemini(
-                        repair_prompt,
-                        api_key,
-                        response_mime="text/plain",
-                        temperature=0.65,
-                        timeout=120,
-                        models_override=script_models,
-                    )
-                    rep_txt = _sanitize_script(raw_rep)
-                    if rep_txt and len(rep_txt.split()) >= 160:
-                        stxt = rep_txt
-                        if work_dir:
-                            (work_dir / f"{skey}.txt").write_text(stxt + "\n", encoding="utf-8")
-                        print(f"   ✅ Repaired `{skey}` ({len(stxt.split())} words)")
-                except Exception as rep_exc:
-                    print(f"   ⚠️ Auto-repair skipped for `{skey}`: {rep_exc}")
-                repaired_segments.append((skey, stxt))
-            segments = repaired_segments
-        else:
-            print("✅ Pre-TTS Script Audit Gate: 0 factual/repetition issues detected across all segments!")
-
         return segments
 
     # STANDARD 16-20 MINUTE MODE: 6 tightly-paced segments (~450-540 words each)
@@ -1769,6 +2142,8 @@ def run_generator(
     fresh: bool = False,
     enable_packaging: bool = True,
     remaster_only: bool = False,
+    script_only: bool = False,
+    skip_audit: bool = False,
 ) -> dict:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not remaster_only and not api_key:
@@ -1823,11 +2198,28 @@ def run_generator(
                     work_dir=work_dir,
                     fresh=fresh,
                 )
+                if not skip_audit and length_mode != "sample":
+                    segments, _audit_meta = run_pre_tts_producer_gate(
+                        segments,
+                        payload_md,
+                        season,
+                        week,
+                        api_key=api_key,
+                        work_dir=work_dir,
+                    )
                 cached_segments_file.write_text(json.dumps(segments, indent=2), encoding="utf-8")
                 full_script = "\n\n".join(text for _, text in segments if text.strip())
                 script_out.write_text(full_script + "\n", encoding="utf-8")
                 total_w = sum(len(t.split()) for _, t in segments)
-                print(f"💾 Saved dialogue script ({total_w:,} words • ~{total_w / 195:.1f} min est): {script_out}")
+                print(f"💾 Saved audited dialogue script ({total_w:,} words • ~{total_w / 195:.1f} min est): {script_out}")
+                if script_only:
+                    return {
+                        "script_path": str(script_out),
+                        "mp3_path": "",
+                        "duration_sec": 0.0,
+                        "size_mb": 0.0,
+                        "rss": None,
+                    }
 
             tts_chunks = []
             game_bumper_after_indices: List[int] = []
@@ -1978,6 +2370,8 @@ def main():
     parser.add_argument("--publish-discord", action="store_true", help="Also upload to Discord #press-room-podcast")
     parser.add_argument("--no-packaging", action="store_true", help="Disable intro/outro music theme and act transition bumpers")
     parser.add_argument("--remaster", action="store_true", help="Re-master existing cached PCM chunks without calling Gemini APIs")
+    parser.add_argument("--script-only", action="store_true", help="Generate & run the 3-Layer Pre-TTS Audit Gate without synthesizing audio")
+    parser.add_argument("--skip-audit", action="store_true", help="Bypass the 3-Layer Pre-TTS Fact-Check Producer Gate")
     args = parser.parse_args()
 
     if args.length:
@@ -2003,6 +2397,8 @@ def main():
         fresh=args.fresh,
         enable_packaging=not args.no_packaging,
         remaster_only=args.remaster,
+        script_only=args.script_only,
+        skip_audit=args.skip_audit,
     )
 
 

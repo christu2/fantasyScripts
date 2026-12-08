@@ -883,6 +883,107 @@ class TestProcessLockAndRSSBuilder(unittest.TestCase):
         attr = attribute_discord_chatter_to_matchups(meta_msgs, matchups_stub, {})
         self.assertEqual(sum(len(v) for v in attr.values()), 0)
 
+    def test_three_layer_producer_gate_deterministic_repair_and_circuit_breaker(self):
+        from unittest.mock import patch
+        from FantasyRecap import gemini_podcast_generator as gpg
+
+        payload = (
+            "## 🔄 ACT 1: THIS WEEK'S TRANSACTIONS\nNo trades.\n\n"
+            "## 🏈 ACT 2: MATCHUP-BY-MATCHUP DEEP DIVE\n\n"
+            "### 🏟️ MATCHUP #1 OF 1: Adam Olen vs Shawn Ullenbrauck\n"
+            "**Final Score:** 106.16 to 72.02 (Margin: 34.14)\n"
+            "**🏆 Playoff Picture Impact:** **Daniel Kruszewski** moves to #8 (42.9% Playoff Odds, 0.0% #1 Bye)\n"
+            "- **rej hoxha Legacy:** ALREADY ELIMINATED BEFORE WEEK 13 (entered at 0.0% PO odds)\n\n"
+            "## 🏆 ACT 3: STANDINGS\nStandings here.\n"
+        )
+        # 1. Layer 1 new checks catch impossible single-game stat, 0% bye claim, already-elim claim, and score typo
+        bad_l1 = [
+            (
+                "seg03_matchup_01",
+                "Chris: Adam crushed Thor 106.16 to 70.02 and Bucky Irving had 1,100 rushing yards on Sunday.\n"
+                "Dave: Meanwhile Daniel controls his own destiny for a first-round bye, and Ray was eliminated this week!\n",
+            ),
+            (
+                "seg12_week_preview_outro",
+                "Chris: " + ("great playoff preview banter " * 80) + "\nDave: Good luck on the waiver wire, BFL!",
+            ),
+        ]
+        issues = gpg.audit_podcast_segments(bad_l1, payload)
+        m_errs = issues.get("seg03_matchup_01", [])
+        self.assertTrue(any("IMPOSSIBLE SINGLE-GAME STAT" in e for e in m_errs))
+        self.assertTrue(any("BYE ODDS" in e for e in m_errs))
+        self.assertTrue(any("ELIMINATION TIMING" in e for e in m_errs))
+        self.assertTrue(any("SCORE TYPO" in e for e in m_errs))
+
+        # Season-qualified yardage MUST NOT false-positive
+        ok_season = [
+            ("seg03_matchup_01", "Chris: Bucky Irving crossed 1,100 rushing yards on the season in a 106.16 to 72.02 win."),
+            ("seg12_week_preview_outro", "Chris: " + ("clean preview " * 140) + "\nDave: Good luck on the waiver wire, BFL!"),
+        ]
+        self.assertEqual(gpg.audit_podcast_segments(ok_season, payload), {})
+
+        # 2. Layer 2 + Layer 3 Auto-Repair PASS path (1 critical issue caught -> repaired -> PASS + report saved)
+        repaired_seg_text = (
+            "Chris: " + ("clean verified football recap " * 40) + "\n"
+            "Dave: " + ("accurate stats and standings analysis " * 40) + " Good luck on the waiver wire, BFL!"
+        )
+        critic_fail_json = json.dumps({
+            "pass": False,
+            "summary": "Found one quote misattribution in seg03_matchup_01.",
+            "issues": [{
+                "segment": "seg03_matchup_01",
+                "severity": "critical",
+                "category": "quote_context",
+                "quote": "Saagar begged Nick for a win",
+                "fact_error": "Saagar's message was about the Trade Commission.",
+                "fix": "Remove the false claim.",
+            }],
+        })
+        critic_pass_json = json.dumps({"pass": True, "summary": "All facts verified.", "issues": []})
+
+        with tempfile.TemporaryDirectory() as td:
+            rpt = Path(td) / "audit_report_pass.md"
+            calls = [critic_fail_json, repaired_seg_text, critic_pass_json]
+            with patch.object(gpg, "_call_gemini", side_effect=calls):
+                out_segs, meta = gpg.run_pre_tts_producer_gate(
+                    ok_season,
+                    payload,
+                    2026,
+                    13,
+                    api_key="test-key",
+                    report_path=rpt,
+                    max_repair_rounds=2,
+                    enable_llm_critic=True,
+                    strict_block=True,
+                )
+            self.assertTrue(meta["passed"])
+            self.assertEqual(meta["repair_rounds"], 1)
+            self.assertTrue(rpt.exists())
+            self.assertIn("PASS", rpt.read_text(encoding="utf-8"))
+            self.assertIn("clean verified football recap", out_segs[0][1])
+
+            # 3. Layer 3 Fail-Closed Circuit-Breaker: persistent critical issue halts BEFORE TTS & calls notify_ops
+            rpt_block = Path(td) / "audit_report_blocked.md"
+            with (
+                patch.object(gpg, "_call_gemini", side_effect=[critic_fail_json, repaired_seg_text, critic_fail_json]),
+                patch.object(gpg, "notify_ops") as mock_ops,
+            ):
+                with self.assertRaises(gpg.PodcastAuditBlockedError):
+                    gpg.run_pre_tts_producer_gate(
+                        ok_season,
+                        payload,
+                        2026,
+                        13,
+                        api_key="test-key",
+                        report_path=rpt_block,
+                        max_repair_rounds=1,
+                        enable_llm_critic=True,
+                        strict_block=True,
+                    )
+            mock_ops.assert_called_once()
+            self.assertTrue(rpt_block.exists())
+            self.assertIn("BLOCKED", rpt_block.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
