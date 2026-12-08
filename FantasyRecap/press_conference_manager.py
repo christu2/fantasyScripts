@@ -223,7 +223,7 @@ def _clean_discord_message(raw_text: str, embeds: list = None, is_reply: bool = 
     return text
 
 
-def harvest_detailed_discord_chatter(channel_id: str = None, week_num: int = None, lookback_days: float = 6.5) -> list:
+def harvest_detailed_discord_chatter(channel_id: str = None, week_num: int = None, lookback_days: float = 7.5) -> list:
     """
     Pulls recent messages from Discord (#trash-talk, #live-game-desk, #commissioner-desk)
     and returns a chronologically sorted list of contextualized message dicts:

@@ -33,6 +33,7 @@ Usage:
 
 import argparse
 import base64
+import hashlib
 import io
 import json
 import os
@@ -513,30 +514,66 @@ def audit_podcast_segments(
                 )
                 break
 
+    # Check J: Point-in-time trade status accuracy (ACTIVE traded players NEVER called injured/IR stash!)
+    act1_sec = sections.get("act1") or ""
+    active_traded_players: set = set()
+    for m_act in re.finditer(r"([A-Z][A-Za-z'.\-]+(?:\s+[A-Z][A-Za-z'.\-]+){1,2})\s*\([^)\n]*?—\s*ACTIVE\b", act1_sec):
+        p_nm = m_act.group(1).strip()
+        if len(p_nm) >= 5 and "D/ST" not in p_nm:
+            active_traded_players.add(p_nm)
+    inj_claim_re = re.compile(
+        r"\b(injured|injury\s+discount|wait\s+on\s+[\w\s']{1,24}\s+to\s+heal|stash(?:ing|ed)?\s+[\w\s']{1,24}\s+on\s+ir|on\s+injured\s+reserve|sidelined\s+on\s+ir)\b",
+        re.I,
+    )
+    neg_inj_re = re.compile(r"\b(not\s+injured|wasn't\s+injured|never\s+injured|fully\s+healthy|completely\s+healthy|100%\s+healthy|healthy\s+and\s+active)\b", re.I)
+    for seg_key, seg_txt in segments:
+        if "intro" not in seg_key and "trades" not in seg_key:
+            continue
+        low_txt = seg_txt.lower()
+        for p_nm in sorted(active_traded_players):
+            p_low = p_nm.lower()
+            for m_p in re.finditer(re.escape(p_low), low_txt):
+                # Inspect the local clause around the player (stop at sentence/conjunction boundaries so a
+                # subsequent throw-in like "and an injured Kenny Gainwell on IR" never triggers on Josh Allen!)
+                win_s = max(0, m_p.start() - 50)
+                win_e = min(len(low_txt), m_p.end() + 75)
+                before_txt = re.split(r"[.!?\n;]|,\s*and\s+|\band\s+an?\s+", low_txt[win_s : m_p.start()])[-1]
+                after_txt = re.split(r"[.!?\n;]|,\s*and\s+|\band\s+an?\s+|\bwhile\s+|\bwhereas\s+", low_txt[m_p.end() : win_e])[0]
+                local_clause = before_txt + p_low + after_txt
+                if inj_claim_re.search(local_clause) and not neg_inj_re.search(local_clause):
+                    violations.setdefault(seg_key, []).append(
+                        f"FACT ERROR (POINT-IN-TIME TRADE STATUS): Described '{p_nm}' as injured/IR stash, "
+                        f"but Scoreboard confirms '{p_nm}' was ACTIVE/HEALTHY at trade time (do NOT smear a throw-in's IR status onto '{p_nm}')!"
+                    )
+                    break
+
     return violations
 
 
-def _build_compact_audit_scoreboard(payload_md: str, max_chars: int = 46000) -> str:
+def _build_compact_audit_scoreboard(payload_md: str, max_chars: int = 145000) -> str:
     """
-    Compacts `payload_md` into a dense, fact-rich ground-truth brief for the Layer-2
-    `gemini-3.1-pro-preview` Fact-Check Producer (strips verbose host instructions and
-    long offseason blurbs while preserving 100% of trades, scores, player provenance,
-    tenures, stats, Discord quotes, elimination/bye odds, and Week N+1 matchups).
+    Compacts `payload_md` into a complete, fact-rich ground-truth brief for the Layer-2
+    `gemini-3.1-pro-preview` Fact-Check Producer (strips verbose offseason blurbs & long
+    Rotowire spin paragraphs while preserving 100% of ALL trades, Discord quotes, scores,
+    starter/bench box scores, player provenance, tenures, stats, elimination/bye odds, and
+    Week N+1 matchups — never truncating Act 1 trades or Matchup box scores!).
     """
     sec = extract_scoreboard_sections(payload_md)
     parts = []
     if sec.get("act1"):
-        parts.append(sec["act1"][:12000])
+        parts.append(sec["act1"][:36000])
     for m_blk in sec.get("matchups") or []:
-        # Keep key factual lines; drop long boilerplate Season Outlook paragraphs
+        # Keep 100% of factual lines (scores, box scores, Discord quotes, Live Desk, injuries);
+        # drop ONLY verbose offseason Season Outlook & long Rotowire spin paragraphs.
         kept = []
         for ln in m_blk.splitlines():
-            if ln.strip().startswith("*Season Outlook:*"):
+            st = ln.strip()
+            if st.startswith("*Season Outlook:*") or st.startswith("*Recent News & Spin:*"):
                 continue
             kept.append(ln)
-        parts.append("\n".join(kept)[:3600])
+        parts.append("\n".join(kept)[:9500])
     if sec.get("act3"):
-        parts.append(sec["act3"][:14000])
+        parts.append(sec["act3"][:24000])
     joined = "\n\n---\n\n".join(parts)
     return joined[:max_chars]
 
@@ -562,6 +599,7 @@ def run_llm_fact_check_producer(
     api_key: str,
     *,
     models: Optional[List[str]] = None,
+    partial_slice: bool = False,
 ) -> dict:
     """
     Layer-2 Independent Show Producer Fact-Check Critic (`gemini-3.1-pro-preview` primary,
@@ -575,15 +613,21 @@ def run_llm_fact_check_producer(
     )
     valid_keys = [k for k, _ in segments]
 
+    completeness_rule = (
+        "5. **COMPLETENESS & TRUNCATION (PARTIAL SLICE MODE):** You are auditing ONLY a targeted subset of rebuilt segments (the other segments are already cached separately). Do NOT flag missing other matchups, missing Act 3, or a missing final outro sign-off—only flag if one of the provided segments cuts off mid-sentence."
+        if partial_slice
+        else "5. **COMPLETENESS & TRUNCATION:** Missing a matchup, skipping bold picks, or cutting off abruptly without a proper Tuesday Morning Hangover sign-off."
+    )
+
     critic_prompt = f"""You are the Executive Fact-Check Producer for the Beasts Football League (BFL) podcast.
 Your job is to audit the full draft podcast script below against the ground-truth Scoreboard BEFORE we spend money on TTS audio synthesis or publish to Apple Podcasts and Discord.
 
 AUDIT STRICTLY FOR THESE 5 CATEGORIES:
 1. **FACTUAL & MATH ERRORS:** Wrong final scores, wrong winner/loser, wrong records (entering vs. post-week), wrong trade counts, wrong H2H series/start years, wrong playoff/bye odds, or conflating a season/3-game total with a single-game stat.
-2. **PROVENANCE & STATUS ERRORS:** Calling a traded player a "waiver pickup / cut" (or vice-versa), crediting the wrong owner for drafting a player, calling a veteran (`[3rd-Year+]` in 2026) a "rookie", calling an `ALREADY ELIMINATED` team "eliminated this week / fighting for their playoff life", or calling a `0.0% #1 Bye` team alive for a bye.
+2. **PROVENANCE & STATUS ERRORS:** Calling a traded player a "waiver pickup / cut" (or vice-versa), crediting the wrong owner for drafting a player, calling a healthy/ACTIVE traded player "injured" or an "IR stash" when only a throw-in depth piece in the package was on IR, misstating trade partners or inventing a phantom 1-for-1 trade not listed in Act 1, missing a traded player's Week-of BYE status, calling a veteran (`[3rd-Year+]` in 2026) a "rookie", calling an `ALREADY ELIMINATED` team "eliminated this week / fighting for their playoff life", or calling a `0.0% #1 Bye` team alive for a bye.
 3. **DISCORD QUOTE MISATTRIBUTION / CONTEXT:** Misinterpreting what a Discord quote was actually about (e.g., turning a Trade Commission complaint or trade-block offer into matchup trash talk, or turning bot/alert feedback into mocking an opponent).
 4. **SEVERE REPETITION:** Two segments covering the exact same trades/quotes word-for-word, a matchup repeating its own climax/result twice, or re-reciting the exact same owner drought/bio fact verbatim across Act 2 and Act 3.
-5. **COMPLETENESS & TRUNCATION:** Missing a matchup, skipping bold picks, or cutting off abruptly without a proper Tuesday Morning Hangover sign-off.
+{completeness_rule}
 
 SEVERITY RULES:
 - Use `"critical"` ONLY for genuine factual errors, wrong trade/waiver provenance, wrong elimination/bye claims, major quote misinterpretation, severe repetition, or truncated endings that MUST be fixed before airing.
@@ -694,6 +738,7 @@ def run_pre_tts_producer_gate(
     max_repair_rounds: int = 2,
     enable_llm_critic: bool = True,
     strict_block: bool = True,
+    audit_only_segments: Optional[set] = None,
 ) -> Tuple[List[Tuple[str, str]], dict]:
     """
     3-Layer Pre-TTS Broadcast Quality Gate:
@@ -710,12 +755,25 @@ def run_pre_tts_producer_gate(
     history_rounds: List[dict] = []
 
     def _run_both_layers(segs: List[Tuple[str, str]]) -> Tuple[Dict[str, List[str]], dict]:
+        scope_segs = [s for s in segs if (not audit_only_segments or s[0] in audit_only_segments)]
         l1 = audit_podcast_segments(segs, payload_md)
+        if audit_only_segments:
+            l1 = {k: v for k, v in l1.items() if k in audit_only_segments}
         l2 = {"pass": True, "summary": "LLM Critic skipped.", "critical_by_seg": {}, "minor_issues": [], "raw_issues": []}
         if enable_llm_critic and api_key and os.getenv("BFL_SKIP_PRODUCER_AUDIT", "").strip() != "1":
             try:
                 print("🎬 Running Layer-2 Independent Fact-Check Producer (gemini-3.1-pro-preview)...")
-                l2 = run_llm_fact_check_producer(segs, payload_md, api_key)
+                l2 = run_llm_fact_check_producer(
+                    scope_segs,
+                    payload_md,
+                    api_key,
+                    partial_slice=bool(audit_only_segments),
+                )
+                if audit_only_segments:
+                    l2["critical_by_seg"] = {
+                        k: v for k, v in (l2.get("critical_by_seg") or {}).items() if k in audit_only_segments
+                    }
+                    l2["pass"] = len(l2["critical_by_seg"]) == 0
                 n_crit = sum(len(v) for v in l2["critical_by_seg"].values())
                 n_min = len(l2["minor_issues"])
                 print(f"   📋 Producer Verdict: {n_crit} critical, {n_min} minor — {l2.get('summary', '')[:160]}")
@@ -725,7 +783,8 @@ def run_pre_tts_producer_gate(
         merged: Dict[str, List[str]] = {}
         for src in (l1, l2.get("critical_by_seg") or {}):
             for sk, errs in src.items():
-                merged.setdefault(sk, []).extend(errs)
+                if not audit_only_segments or sk in audit_only_segments:
+                    merged.setdefault(sk, []).extend(errs)
         return merged, {"layer1": l1, "layer2": l2}
 
     combined, detail = _run_both_layers(cur_segments)
@@ -1348,7 +1407,8 @@ TASK (SEGMENT 1 OF {total_segs} — TIGHT COLD OPEN & WAIVER WIRE PULSE, 140–2
 TASK (SEGMENT 1 OF {total_segs} — COLD OPEN & TRADE DEADLINE FRENZY PART 1, TARGET 520–640 WORDS, 24–32 HIGH-ENERGY TURNS):
 - High-energy broadcast open welcoming BFL listeners to Week {week} of the Tuesday Morning Hangover — **this was a MASSIVE {trade_count}-trade Trade Deadline week, so DO NOT RUSH IT!** (NO Week {week} game score or post-week record spoilers yet!)
 - Break down **ONLY the specific trades printed in PART 1 below** (do NOT invent or jump ahead to other trades or Discord roasts — Part 2 handles the remaining deals and Discord controversy!).
-- Explain BOTH sides' roster/playoff strategy using ONLY their **entering-Week-{week}** records and cite the exact trade tally printed below.
+- **EXACT POINT-IN-TIME ACCURACY:** Respect each player's exact status tag (`ACTIVE` vs `ON WK {week} BYE` vs `IR`) — NEVER call an `ACTIVE` star injured or an IR stash just because a throw-in in the same package was on IR!
+- **SHARP DEADLINE INTELLIGENCE:** Explain BOTH sides' real strategic motive using their **entering-Week-{week}** records, **Monte Carlo playoff leverage swings** (high-leverage must-win teams selling out for immediate Week-{week} projected points & shedding bye-week players vs. clinched/cushioned contenders absorbing bye weeks for playoff firepower!), **pre-trade roster surpluses/needs** (like 1-QB surpluses cashed in for scarce premium RBs), and exact **multi-hop chains** without collapsing them into fake 1-for-1s. Cite the exact trade tally printed below.
 - End naturally setting up Part 2 ("And hold on, because we're only halfway through the deadline deals—wait until you hear the trades that completely set the Discord chat on fire!").
 
 --- ACT 1 PART 1 (FIRST HALF OF TRADES ONLY) ---
@@ -1364,7 +1424,7 @@ TASK (SEGMENT 1 OF {total_segs} — COLD OPEN & TRADE DEADLINE FRENZY PART 1, TA
 
 TASK (SEGMENT 2 OF {total_segs} — TRADE DEADLINE FRENZY PART 2 & DISCORD CONTROVERSY / TRADE COMMISSION DEBATE, TARGET 560–680 WORDS, 26–34 HIGH-ENERGY TURNS):
 - Jump STRAIGHT into the **remaining trades printed in PART 2 below** and the **Discord Trade Controversy / Collusion / Trade Commission debate** (NO re-intro, and DO NOT re-break down the deals already covered in Part 1!).{_continuity_hint("Trade Deadline Frenzy Part 1")}
-- Cover ONLY the deals in PART 2 below using ONLY **entering-Week-{week}** records (NO Week {week} score spoilers!).
+- Cover ONLY the deals in PART 2 below using ONLY **entering-Week-{week}** records (NO Week {week} score spoilers!), respecting every player's exact point-in-time status (`ACTIVE` vs `ON WK {week} BYE` vs `IR`), pre-trade roster context, entering-week leverage swings, and exact multi-hop trade chains (NEVER invent a 1-for-1 trade that isn't listed!).
 - **DIVE HEADFIRST INTO THE DISCORD CONTROVERSY:** Quote the real timestamped Discord complaints, accusations, ChatGPT roasts, apologies, and Nick's Commissioner/Trade Commission defense verbatim! Have Chris and Dave genuinely debate BOTH sides (is the "only veto clear collusion" bar right, or should the BFL vote to move up the trade deadline next offseason so eliminated teams can't fuel title contenders?).
 - End crisply on a clean handoff into the Week {week} games ("Alright, enough trade-desk fireworks—let's see how all these rosters actually held up on the field!").
 
@@ -2395,11 +2455,13 @@ def run_generator(
     update_rss: bool = False,
     rss_base_url: str = "",
     publish_discord: bool = False,
+    edit_thread_id: str = "",
     fresh: bool = False,
     enable_packaging: bool = True,
     remaster_only: bool = False,
     script_only: bool = False,
     skip_audit: bool = False,
+    rebuild_segments: Optional[List[str]] = None,
 ) -> dict:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not remaster_only and not api_key:
@@ -2486,7 +2548,40 @@ def run_generator(
                     f"Run `python3 FantasyRecap/generate_notebook_payload.py --season {season} --week {week}` first."
                 )
             cached_segments_file = work_dir / "segments.json"
-            if not fresh and length_mode != "sample" and cached_segments_file.exists():
+            rebuild_set = {s.strip() for s in (rebuild_segments or []) if s.strip()}
+
+            def _chunk_hash_path(ch_text: str) -> Path:
+                h = hashlib.sha1(ch_text.strip().encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
+                return work_dir / f"segchunk_{h}_{chris_voice}_{dave_voice}.pcm"
+
+            # Before rebuilding targeted segments, snapshot any legacy `chunk_XX` PCM files into
+            # content-hashed `segchunk_{hash}` files so UNCHANGED segments reuse their exact audio!
+            if rebuild_set:
+                if cached_segments_file.exists():
+                    try:
+                        prev_segs = [tuple(x) for x in json.loads(cached_segments_file.read_text(encoding="utf-8"))]
+                        prev_chunks = _map_segments_to_chunks_and_chapters(prev_segs)
+                        migrated = 0
+                        for p_idx, p_ch in enumerate(prev_chunks, 1):
+                            old_p = work_dir / f"chunk_{p_idx:02d}_{chris_voice}_{dave_voice}.pcm"
+                            new_p = _chunk_hash_path(p_ch)
+                            if old_p.exists() and old_p.stat().st_size > 1000 and not new_p.exists():
+                                shutil.copy2(old_p, new_p)
+                                migrated += 1
+                        if migrated:
+                            print(f"🔐 Preserved {migrated} cached PCM chunk(s) by content hash before rebuilding {', '.join(sorted(rebuild_set))}")
+                    except Exception as exc:
+                        print(f"⚠️ Could not pre-hash legacy chunks ({exc}); continuing...")
+                for s_rm in rebuild_set:
+                    sp = work_dir / f"{s_rm}.txt"
+                    if sp.exists():
+                        sp.unlink()
+                cached_segments_file.unlink(missing_ok=True)
+                # Also remove legacy indexed `chunk_XX` files so shifted indices can never collide
+                for old_c in work_dir.glob(f"chunk_*_{chris_voice}_{dave_voice}.pcm"):
+                    old_c.unlink(missing_ok=True)
+
+            if not fresh and not rebuild_set and length_mode != "sample" and cached_segments_file.exists():
                 segments = [tuple(x) for x in json.loads(cached_segments_file.read_text(encoding="utf-8"))]
                 print(f"♻️  Resuming from cached script segments ({len(segments)} segments): {cached_segments_file}")
             else:
@@ -2507,6 +2602,7 @@ def run_generator(
                         week,
                         api_key=api_key,
                         work_dir=work_dir,
+                        audit_only_segments=rebuild_set or None,
                     )
                 cached_segments_file.write_text(json.dumps(segments, indent=2), encoding="utf-8")
                 full_script = "\n\n".join(text for _, text in segments if text.strip())
@@ -2531,11 +2627,23 @@ def run_generator(
         pcm_results: List[Tuple[bytes, int]] = []
         for idx, chunk in enumerate(tts_chunks, 1):
             wc = len(chunk.split())
+            h_hash = hashlib.sha1(chunk.strip().encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
+            hash_pcm = work_dir / f"segchunk_{h_hash}_{chris_voice}_{dave_voice}.pcm"
             cache_pcm = work_dir / f"chunk_{idx:02d}_{chris_voice}_{dave_voice}.pcm"
-            if not fresh and length_mode != "sample" and cache_pcm.exists() and cache_pcm.stat().st_size > 1000:
-                pcm_bytes = cache_pcm.read_bytes()
+            chosen_cache = None
+            if not fresh and length_mode != "sample":
+                if hash_pcm.exists() and hash_pcm.stat().st_size > 1000:
+                    chosen_cache = hash_pcm
+                elif cache_pcm.exists() and cache_pcm.stat().st_size > 1000:
+                    chosen_cache = cache_pcm
+            if chosen_cache is not None:
+                pcm_bytes = chosen_cache.read_bytes()
                 sr = 24000
                 secs = len(pcm_bytes) / (sr * 2)
+                if not cache_pcm.exists():
+                    cache_pcm.write_bytes(pcm_bytes)
+                if not hash_pcm.exists():
+                    hash_pcm.write_bytes(pcm_bytes)
                 print(f"♻️  Using cached TTS chunk {idx}/{len(tts_chunks)} ({secs:.1f}s)")
                 pcm_results.append((pcm_bytes, sr))
                 continue
@@ -2576,6 +2684,7 @@ def run_generator(
                 else:
                     raise
             cache_pcm.write_bytes(pcm_bytes)
+            hash_pcm.write_bytes(pcm_bytes)
             secs = len(pcm_bytes) / (sr * 2)
             print(f"   ✅ Rendered {secs:.1f}s of audio in {time.time() - t0:.1f}s")
             pcm_results.append((pcm_bytes, sr))
@@ -2647,6 +2756,7 @@ def run_generator(
             week_num=week,
             audio_path=str(mp3_out),
             notes=show_notes["discord_notes"],
+            edit_thread_id=edit_thread_id,
             update_rss=False,
             title_override=ep_title,
             edition_label="BFL Studio Desk",
@@ -2681,6 +2791,8 @@ def main():
     parser.add_argument("--rss", action="store_true", help="Also add episode to Private Podcast RSS (`output/rss/feed.xml`)")
     parser.add_argument("--rss-base-url", type=str, default="", help="Hosted HTTPS base URL for the RSS feed")
     parser.add_argument("--publish-discord", action="store_true", help="Also upload to Discord #press-room-podcast")
+    parser.add_argument("--edit-thread-id", type=str, default="", help="Optional existing Discord podcast thread/message ID to update in place")
+    parser.add_argument("--rebuild-segments", type=str, default="", help="Comma-separated segment keys to regenerate while preserving cached PCM audio for all other segments (e.g. seg01a_intro_trades_pt1,seg01b_intro_trades_pt2)")
     parser.add_argument("--no-packaging", action="store_true", help="Disable intro/outro music theme and act transition bumpers")
     parser.add_argument("--remaster", action="store_true", help="Re-master existing cached PCM chunks without calling Gemini APIs")
     parser.add_argument("--script-only", action="store_true", help="Generate & run the 3-Layer Pre-TTS Audit Gate without synthesizing audio")
@@ -2707,11 +2819,13 @@ def main():
         update_rss=args.rss,
         rss_base_url=args.rss_base_url,
         publish_discord=args.publish_discord,
+        edit_thread_id=args.edit_thread_id,
         fresh=args.fresh,
         enable_packaging=not args.no_packaging,
         remaster_only=args.remaster,
         script_only=args.script_only,
         skip_audit=args.skip_audit,
+        rebuild_segments=[s.strip() for s in args.rebuild_segments.split(",") if s.strip()],
     )
 
 

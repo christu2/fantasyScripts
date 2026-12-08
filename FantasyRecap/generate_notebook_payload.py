@@ -703,6 +703,518 @@ def calculate_season_trajectories(raw_data: dict, current_week: int, teams: dict
 
     return records
 
+_PRO_TEAM_SCHEDULE_CACHE: dict = {}
+
+
+def fetch_pro_team_schedule_metadata(season: int) -> dict:
+    """
+    Fetches NFL team bye weeks and weekly game-window boundaries from ESPN's
+    `proTeamSchedules_wl` endpoint (cached in memory per season).
+    Returns:
+      {
+        'bye_week_by_pro_team': {pro_team_id: bye_week_int},
+        'week_end_ms': {scoring_period_int: last_game_plus_4h_ms},
+      }
+    """
+    if season in _PRO_TEAM_SCHEDULE_CACHE:
+        return _PRO_TEAM_SCHEDULE_CACHE[season]
+
+    meta = {'bye_week_by_pro_team': {}, 'week_end_ms': {}}
+    try:
+        url = f"https://lm-api-reads.fantasy.espn.com/apis/v3/games/ffl/seasons/{season}?view=proTeamSchedules_wl"
+        r = requests.get(url, timeout=10)
+        if r.status_code == 200:
+            pro_teams = r.json().get('settings', {}).get('proTeams', [])
+            sp_max: dict = {}
+            for pt in pro_teams:
+                ptid = pt.get('id')
+                bw = pt.get('byeWeek')
+                if ptid is not None and bw:
+                    meta['bye_week_by_pro_team'][int(ptid)] = int(bw)
+                for sp_str, games in (pt.get('proGamesByScoringPeriod') or {}).items():
+                    try:
+                        sp = int(sp_str)
+                    except Exception:
+                        continue
+                    for g in games:
+                        gd = g.get('date')
+                        if gd:
+                            sp_max[sp] = max(sp_max.get(sp, 0), int(gd))
+            # A fantasy week closes ~4 hours after its final NFL kickoff (MNF)
+            for sp, mx in sp_max.items():
+                meta['week_end_ms'][sp] = mx + (4 * 3600 * 1000)
+    except Exception:
+        pass
+
+    _PRO_TEAM_SCHEDULE_CACHE[season] = meta
+    return meta
+
+
+def map_trade_timestamp_to_week(ts_ms: int, week_end_ms: dict, fallback_week: int) -> int:
+    """Maps an ESPN trade execution epoch (ms) to its exact fantasy week (scoring period)."""
+    if not ts_ms or not week_end_ms:
+        return int(fallback_week)
+    for sp in sorted(week_end_ms.keys()):
+        if ts_ms <= week_end_ms[sp]:
+            return int(sp)
+    return int(fallback_week)
+
+
+def _format_ct_timestamp(ts_ms: int) -> str:
+    """Formats an epoch timestamp (ms) into human-readable Central Time (e.g., 'Tue Dec 1, 4:35 PM CT')."""
+    if not ts_ms:
+        return ""
+    try:
+        from zoneinfo import ZoneInfo
+        dt = datetime.datetime.fromtimestamp(ts_ms / 1000.0, tz=ZoneInfo("America/Chicago"))
+        hour12 = dt.strftime("%I").lstrip("0") or "12"
+        return f"{dt.strftime('%a %b')} {dt.day}, {hour12}:{dt.strftime('%M %p')} CT"
+    except Exception:
+        dt = datetime.datetime.fromtimestamp(ts_ms / 1000.0)
+        return dt.strftime("%a %b %d, %I:%M %p")
+
+
+def fetch_espn_activity_trade_topics(league_id: str, season: int, cookies: dict, limit: int = 250) -> list:
+    """
+    Fetches authoritative executed trades from ESPN's `kona_league_communication`
+    activity feed (`ACTIVITY_TRANSACTIONS`, `messageTypeId == 244` = Trade Processed).
+    Returns the raw list of topic dicts across all 16 teams (never stripped by team visibility).
+    """
+    if not league_id:
+        return []
+    url = (
+        f"https://lm-api-reads.fantasy.espn.com/apis/v3/games/ffl/seasons/{season}"
+        f"/segments/0/leagues/{league_id}/communication/?view=kona_league_communication"
+    )
+    topics: list = []
+    offset = 0
+    page_size = min(200, max(50, int(limit)))
+    try:
+        while offset < limit:
+            flt = {
+                "topics": {
+                    "filterType": {"value": ["ACTIVITY_TRANSACTIONS"]},
+                    "limit": page_size,
+                    "limitPerMessageSet": {"value": 25},
+                    "offset": offset,
+                    "sortMessageDate": {"sortPriority": 1, "sortAsc": False},
+                    "sortFor": {"sortPriority": 2, "sortAsc": False},
+                    "filterIncludeMessageTypeIds": {"value": [244]},
+                }
+            }
+            r = requests.get(
+                url,
+                cookies=cookies or {},
+                headers={"x-fantasy-filter": json.dumps(flt)},
+                timeout=12,
+            )
+            if r.status_code != 200:
+                break
+            batch = r.json().get("topics") or []
+            if not batch:
+                break
+            topics.extend(batch)
+            if len(batch) < page_size:
+                break
+            offset += len(batch)
+    except Exception:
+        pass
+    return topics
+
+
+def resolve_point_in_time_player_status(
+    *,
+    on_bye: bool,
+    wk_proj: float | None,
+    wk_pts: float | None,
+    raw_injury: str,
+    prev_slot: int | None = None,
+) -> str:
+    """
+    Computes a player's accurate POINT-IN-TIME status for the specific trade week `w`.
+    Priority:
+      1. `ON_BYE` if their NFL team had its bye in Week `w` (ESPN keeps `injuryStatus == 'ACTIVE'` on byes).
+      2. `ACTIVE` if they had positive Week `w` projected points (`wk_proj > 0`) or scored/played (`wk_pts > 0`) —
+         this guarantees healthy/returning stars (e.g. Josh Allen or Josh Jacobs coming off prior-week IR)
+         are NEVER mislabeled as injured because of stale/later status fields.
+      3. Explicit sidelined status (`IR`, `OUT`, `DOUBTFUL`, `SUSPENSION`) when `wk_proj` is 0/absent.
+      4. `OUT/INACTIVE` if `QUESTIONABLE` with `0.0` Week `w` projection (ruled inactive).
+      5. Fallback `ACTIVE`.
+    """
+    if on_bye:
+        return "ON_BYE"
+    if (wk_proj is not None and wk_proj > 0.0) or (wk_pts is not None and wk_pts > 0.0):
+        return "ACTIVE"
+    inj_u = str(raw_injury or "ACTIVE").upper().strip()
+    if inj_u in ("INJURY_RESERVE", "IR") or (prev_slot == 21 and (wk_proj is None or wk_proj <= 0.0)):
+        return "IR"
+    if inj_u in ("OUT", "DOUBTFUL", "SUSPENSION"):
+        return inj_u
+    if inj_u == "QUESTIONABLE" and wk_proj is not None and wk_proj <= 0.0:
+        return "OUT/INACTIVE"
+    if (wk_proj is not None and wk_proj <= 0.0) and (wk_pts is None or wk_pts <= 0.0):
+        return "INACTIVE/BYE"
+    return "ACTIVE"
+
+
+def parse_espn_activity_trades(
+    topics: list,
+    teams: dict,
+    week_end_ms: dict = None,
+    fallback_week: int = 1,
+) -> list:
+    """
+    Parses authoritative executed trades from ESPN's `kona_league_communication`
+    (`ACTIVITY_TRANSACTIONS`, `messageTypeId == 244` = Trade Processed).
+    Preserves exact atomic trades, chronological timestamps, and multi-hop chains
+    without any roster-diffing hallucinations.
+    """
+    parsed = []
+    seen_topics = set()
+    for tp in topics or []:
+        if tp.get('isDeleted'):
+            continue
+        tid_key = tp.get('id')
+        if tid_key and tid_key in seen_topics:
+            continue
+
+        trade_msgs = [
+            m for m in (tp.get('messages') or [])
+            if m.get('messageTypeId') == 244
+            and not m.get('isDeleted')
+            and m.get('from') is not None
+            and m.get('to') is not None
+            and int(m.get('from')) > 0
+            and int(m.get('to')) > 0
+            and int(m.get('from')) != int(m.get('to'))
+            and m.get('targetId') is not None
+        ]
+        if not trade_msgs:
+            continue
+
+        team_ids = sorted({int(m['from']) for m in trade_msgs} | {int(m['to']) for m in trade_msgs})
+        if len(team_ids) != 2:
+            continue
+
+        ta, tb = team_ids[0], team_ids[1]
+        a_pids = []
+        b_pids = []
+        seen_moves = set()
+        for m in trade_msgs:
+            fr = int(m['from'])
+            to = int(m['to'])
+            pid = int(m['targetId'])
+            mv_key = (fr, to, pid)
+            if mv_key in seen_moves:
+                continue
+            seen_moves.add(mv_key)
+            if fr == ta and to == tb:
+                a_pids.append(pid)
+            elif fr == tb and to == ta:
+                b_pids.append(pid)
+
+        if not a_pids or not b_pids:
+            continue
+
+        ts_ms = int(tp.get('date') or 0)
+        wk = map_trade_timestamp_to_week(ts_ms, week_end_ms or {}, fallback_week)
+        owner_a = teams.get(ta, {}).get('owner', f"Team {ta}")
+        owner_b = teams.get(tb, {}).get('owner', f"Team {tb}")
+        if tid_key:
+            seen_topics.add(tid_key)
+
+        parsed.append({
+            'topic_id': tid_key or f"trade_{wk}_{ta}_{tb}_{ts_ms}",
+            'week': wk,
+            'timestamp_ms': ts_ms,
+            'timestamp_ct': _format_ct_timestamp(ts_ms),
+            'team_a_id': ta,
+            'team_b_id': tb,
+            'owner_a': owner_a,
+            'owner_b': owner_b,
+            'a_sends': [{'id': pid} for pid in a_pids],
+            'b_sends': [{'id': pid} for pid in b_pids],
+            'source': 'espn_activity_244',
+        })
+
+    parsed.sort(key=lambda x: (int(x.get('week') or 0), int(x.get('timestamp_ms') or 0), str(x.get('topic_id') or '')))
+    return parsed
+
+
+def annotate_same_week_multi_hop_chains(trades: list) -> None:
+    """
+    Detects players flipped across 2+ trades in the same fantasy week and annotates
+    downstream trades with exact multi-hop lineage (e.g., Samran -> Lukose -> Blake -> Nitesh).
+    """
+    by_week: dict = {}
+    for tr in trades:
+        by_week.setdefault(int(tr.get('week') or 0), []).append(tr)
+
+    for wk, wk_trades in by_week.items():
+        wk_trades.sort(key=lambda x: (int(x.get('timestamp_ms') or 0), str(x.get('topic_id') or '')))
+        player_path: dict = {}  # player_key -> list of (owner_name, ts_ct)
+        player_display: dict = {}
+        for tr in wk_trades:
+            notes = []
+            oa = tr.get('owner_a', '')
+            ob = tr.get('owner_b', '')
+            ts_ct = tr.get('timestamp_ct', '')
+            moves = [
+                (p, oa, ob) for p in tr.get('a_sends', [])
+            ] + [
+                (p, ob, oa) for p in tr.get('b_sends', [])
+            ]
+            for p, frm, to in moves:
+                if not isinstance(p, dict):
+                    continue
+                pkey = p.get('id') if p.get('id') is not None else str(p.get('name', '')).lower()
+                pnm = p.get('name', str(pkey))
+                player_display[pkey] = pnm
+                if pkey not in player_path:
+                    player_path[pkey] = [frm, to]
+                else:
+                    if player_path[pkey][-1] == frm:
+                        player_path[pkey].append(to)
+                    else:
+                        player_path[pkey].extend([frm, to])
+                    chain_str = " -> ".join(player_path[pkey])
+                    hops = len(player_path[pkey]) - 1
+                    notes.append(f"{pnm} flipped again ({hops}x in Week {wk}: {chain_str})")
+            if notes:
+                tr['multi_hop_notes'] = notes
+            else:
+                tr.pop('multi_hop_notes', None)
+
+
+def _lookup_owner_playoff_profile(owner: str, entering_playoff_odds: dict) -> dict:
+    """Finds `owner`'s entering-week Monte Carlo playoff odds & leverage swing."""
+    if not entering_playoff_odds or not owner:
+        return {}
+    if owner in entering_playoff_odds:
+        return entering_playoff_odds[owner]
+    std = 'rej hoxha' if owner.lower() == 'rej hoxha' else standardize_name(owner)
+    if std in entering_playoff_odds:
+        return entering_playoff_odds[std]
+    low = owner.lower()
+    for k, v in entering_playoff_odds.items():
+        if str(k).lower() == low or str(v.get('owner', '')).lower() == low:
+            return v
+    return {}
+
+
+def _summarize_pretrade_roster_context(
+    owner: str,
+    sent_players: list,
+    acquired_players: list,
+    pre_trade_raw: dict,
+    raw_data: dict,
+    teams: dict,
+    player_context: dict,
+    week_num: int,
+    bye_week_by_pro_team: dict = None,
+    pre_trade_entries: list = None,
+) -> dict:
+    """
+    Inspects `owner`'s POINT-IN-TIME pre-trade roster (`pre_trade_entries` from chronological replay,
+    else `pre_trade_raw` Week w-1 before the deal; falls back to `raw_data` if absent) to detect:
+      - `qb_surplus_others`: other starting-caliber QBs still on `owner`'s roster when trading a QB
+      - `te_surplus_others`: other top TEs still on `owner`'s roster when trading a TE
+      - `qb_room_pre`: pre-trade QB room (helpful when acquiring a QB to explain weak/bye QB room)
+      - `rb_active_count_pre` / `rb_names_pre`: active pre-trade RB room
+      - `need_summary`: concrete positional need / injured or bye incumbents at acquired positions
+      - `pos_snapshot`: concise pre-trade depth summary at the traded positions
+    """
+    result = {
+        'qb_surplus_others': [],
+        'te_surplus_others': [],
+        'qb_room_pre': [],
+        'qb_active_count_pre': 0,
+        'rb_active_count_pre': 0,
+        'rb_names_pre': [],
+        'need_summary': '',
+        'pos_snapshot': '',
+    }
+    roster_src = pre_trade_raw or raw_data
+    if pre_trade_entries is None and (not roster_src or not teams):
+        return result
+
+    pos_map = {1: 'QB', 2: 'RB', 3: 'WR', 4: 'TE', 5: 'K', 16: 'D/ST'}
+    bye_map = bye_week_by_pro_team or {}
+    target_tid = None
+    for tid, t_info in (teams or {}).items():
+        if t_info.get('owner') == owner:
+            target_tid = tid
+            break
+    if pre_trade_entries is None and target_tid is None:
+        return result
+
+    entries = list(pre_trade_entries) if pre_trade_entries is not None else []
+    if pre_trade_entries is None:
+        for t in roster_src.get('teams', []):
+            if t.get('id') == target_tid:
+                entries = t.get('roster', {}).get('entries', [])
+                break
+    if not entries:
+        return result
+
+    sent_names = {(p['name'] if isinstance(p, dict) else str(p)).lower() for p in (sent_players or [])}
+    acq_names = {(p['name'] if isinstance(p, dict) else str(p)).lower() for p in (acquired_players or [])}
+    sent_positions = {p.get('pos', 'FLEX') for p in (sent_players or []) if isinstance(p, dict)}
+    acq_positions = {p.get('pos', 'FLEX') for p in (acquired_players or []) if isinstance(p, dict)}
+
+    # Build week_num projections & actuals from raw_data (trade week!) when available
+    wk_proj_by_pid = {}
+    wk_pts_by_pid = {}
+    inj_by_pid = {}
+    if raw_data:
+        for t in raw_data.get('teams', []):
+            for e in t.get('roster', {}).get('entries', []):
+                pl = e.get('playerPoolEntry', {}).get('player', {})
+                pid = pl.get('id')
+                if not pid:
+                    continue
+                if pl.get('injuryStatus'):
+                    inj_by_pid[pid] = pl.get('injuryStatus')
+                for s in pl.get('stats', []):
+                    if s.get('scoringPeriodId') == week_num:
+                        if s.get('statSourceId') == 1:
+                            wk_proj_by_pid[pid] = float(s.get('appliedTotal', 0.0) or 0.0)
+                        elif s.get('statSourceId') == 0:
+                            wk_pts_by_pid[pid] = float(s.get('appliedTotal', 0.0) or 0.0)
+
+    by_pos: dict = {'QB': [], 'RB': [], 'WR': [], 'TE': []}
+    for e in entries:
+        pl = e.get('playerPoolEntry', {}).get('player', {})
+        pid = pl.get('id')
+        pname = pl.get('fullName', '')
+        pos = pos_map.get(pl.get('defaultPositionId', 0), 'FLEX')
+        if not pname or pos not in by_pos:
+            continue
+        ctx = (player_context or {}).get(pid, {})
+        season_avg = float(ctx.get('season_avg', 0.0) or 0.0)
+        pos_rank = int(ctx.get('pos_rank', 999) or 999)
+        pro_tid = pl.get('proTeamId')
+        on_bye = bool(pro_tid is not None and bye_map.get(int(pro_tid)) == week_num)
+        wk_proj = wk_proj_by_pid.get(pid, None)
+        wk_pts = wk_pts_by_pid.get(pid, None)
+        if wk_proj is None:
+            for s in pl.get('stats', []):
+                if s.get('scoringPeriodId') == week_num and s.get('statSourceId') == 1:
+                    wk_proj = float(s.get('appliedTotal', 0.0) or 0.0)
+                elif s.get('scoringPeriodId') == week_num and s.get('statSourceId') == 0:
+                    wk_pts = float(s.get('appliedTotal', 0.0) or 0.0)
+        slot = e.get('lineupSlotId', 20)
+        raw_inj = inj_by_pid.get(pid, ctx.get('injury', pl.get('injuryStatus', 'ACTIVE')))
+        pit_status = resolve_point_in_time_player_status(
+            on_bye=on_bye,
+            wk_proj=wk_proj,
+            wk_pts=wk_pts,
+            raw_injury=raw_inj,
+            prev_slot=slot,
+        )
+        is_active_wk = (pit_status == 'ACTIVE')
+        by_pos[pos].append({
+            'id': pid,
+            'name': pname,
+            'season_avg': season_avg,
+            'pos_rank': pos_rank,
+            'on_bye': on_bye,
+            'pit_status': pit_status,
+            'wk_proj': wk_proj if wk_proj is not None else 0.0,
+            'is_active_wk': is_active_wk,
+            'slot': slot,
+        })
+
+    # Detect QB surplus (had 2+ starting-caliber QBs pre-trade and traded one away!)
+    if 'QB' in sent_positions:
+        for q in sorted(by_pos['QB'], key=lambda x: -max(x['season_avg'], x['wk_proj'])):
+            if q['name'].lower() in sent_names or q['name'].lower() in acq_names:
+                continue
+            if q['is_active_wk'] and (q['season_avg'] >= 12.0 or q['wk_proj'] >= 11.0 or q['pos_rank'] <= 24):
+                lbl = f"{q['name']} ({q['season_avg']} PPG)" if q['season_avg'] > 0 else q['name']
+                result['qb_surplus_others'].append(lbl)
+
+    # Track pre-trade QB room (before acquiring/sending)
+    pre_qbs = sorted(
+        [q for q in by_pos['QB'] if q['name'].lower() not in acq_names],
+        key=lambda x: -max(x['season_avg'], x['wk_proj']),
+    )
+    result['qb_active_count_pre'] = sum(1 for q in pre_qbs if q['is_active_wk'])
+    for q in pre_qbs[:3]:
+        tag = f" [Wk {week_num} BYE]" if q['on_bye'] else (f" [{q['pit_status']}]" if not q['is_active_wk'] else (f" ({q['season_avg']} PPG)" if q['season_avg'] > 0 else ""))
+        result['qb_room_pre'].append(f"{q['name']}{tag}")
+
+    # Detect TE surplus
+    if 'TE' in sent_positions:
+        for te in sorted(by_pos['TE'], key=lambda x: -max(x['season_avg'], x['wk_proj'])):
+            if te['name'].lower() in sent_names or te['name'].lower() in acq_names:
+                continue
+            if te['is_active_wk'] and (te['season_avg'] >= 8.5 or te['pos_rank'] <= 14):
+                lbl = f"{te['name']} ({te['season_avg']} PPG)" if te['season_avg'] > 0 else te['name']
+                result['te_surplus_others'].append(lbl)
+
+    # Track pre-trade RB room
+    active_rbs = [
+        r for r in by_pos['RB']
+        if r['name'].lower() not in acq_names and r['is_active_wk'] and (r['season_avg'] >= 7.0 or r['wk_proj'] >= 6.0)
+    ]
+    result['rb_active_count_pre'] = len(active_rbs)
+    result['rb_names_pre'] = [r['name'] for r in sorted(active_rbs, key=lambda x: -max(x['season_avg'], x['wk_proj']))[:3]]
+
+    # Build point-in-time positional need summary strictly from the PRE-TRADE roster (no post-trade anachronisms!)
+    req_starters = {'QB': 1, 'RB': 2, 'WR': 2, 'TE': 1}
+    need_notes = []
+    for pos in ('QB', 'RB', 'WR', 'TE'):
+        if pos not in acq_positions:
+            continue
+        other_active = []
+        other_sidelined = []
+        for pl in by_pos[pos]:
+            if pl['name'].lower() in acq_names or pl['name'].lower() in sent_names:
+                continue
+            if pl['is_active_wk']:
+                other_active.append(pl['name'])
+            else:
+                rsn = (
+                    f"Wk {week_num} BYE"
+                    if pl['on_bye']
+                    else (
+                        "IR"
+                        if pl['pit_status'] == 'IR'
+                        else (
+                            "inactive/bye"
+                            if pl['pit_status'] == 'INACTIVE/BYE'
+                            else pl['pit_status'].title()
+                        )
+                    )
+                )
+                other_sidelined.append(f"{pl['name']} ({rsn})")
+        req = req_starters.get(pos, 1)
+        if other_sidelined and len(other_active) < req:
+            s_str = ", ".join(other_sidelined[:3])
+            a_str = f"only {len(other_active)} other active {pos} ({', '.join(other_active)})" if other_active else f"0 other active {pos}s"
+            need_notes.append(f"with {s_str} unavailable, {owner} had {a_str} pre-trade")
+        elif other_sidelined:
+            need_notes.append(f"{', '.join(other_sidelined[:2])} unavailable at {pos}")
+        elif len(other_active) < req:
+            need_notes.append(f"thin {pos} room pre-trade (only {len(other_active)} active {pos})")
+    result['need_summary'] = "; ".join(need_notes)
+
+    # Build concise pre-trade roster snapshot for relevant positions
+    snap_bits = []
+    relevant_pos = [p for p in ('QB', 'RB', 'WR', 'TE') if p in (sent_positions | acq_positions)]
+    for pos in relevant_pos[:3]:
+        room = sorted(by_pos[pos], key=lambda x: (-max(x['season_avg'], x['wk_proj']), x['name']))[:3]
+        if room:
+            r_strs = []
+            for pl in room:
+                tag = f" [Wk {week_num} BYE]" if pl['on_bye'] else (f" [{pl['pit_status']}]" if not pl['is_active_wk'] else "")
+                r_strs.append(f"{pl['name']}{tag}")
+            snap_bits.append(f"{pos}: {', '.join(r_strs)}")
+    result['pos_snapshot'] = " | ".join(snap_bits)
+    return result
+
+
 def _summarize_manager_position_need(
     owner: str,
     acquired_players: list,
@@ -810,19 +1322,32 @@ def analyze_trade_strategic_motives(
     raw_data: dict = None,
     player_context: dict = None,
     week_num: int = None,
+    entering_playoff_odds: dict = None,
+    pre_trade_ctx_a: dict = None,
+    pre_trade_ctx_b: dict = None,
+    bye_week_by_pro_team: dict = None,
 ) -> dict:
-    """Generates calibrated, roster-aware strategic explanations for why each manager made the move."""
+    """
+    Generates calibrated, point-in-time roster-aware & playoff-leverage-aware strategic
+    explanations for why each manager made the move.
+    """
     a = tr['owner_a']
     b = tr['owner_b']
     a_sends = tr['a_sends']
     b_sends = tr['b_sends']
-    
+    eff_wk = int(tr.get('week') or week_num or entering_week or 1)
+
     a_names = [p['name'] if isinstance(p, dict) else p for p in a_sends]
     b_names = [p['name'] if isinstance(p, dict) else p for p in b_sends]
     all_names_str = ' '.join(a_names + b_names)
 
-    # Index player_context by lowercase full name for caliber calibration
+    # Index player_context by ID and lowercase full name for caliber calibration
+    ctx_by_pid = dict(player_context or {})
     ctx_by_name = {}
+    for _pid, _c in ctx_by_pid.items():
+        _nm = str(_c.get('name') or '').strip().lower()
+        if _nm:
+            ctx_by_name[_nm] = _c
     if raw_data and player_context:
         for t in raw_data.get('teams', []):
             for e in t.get('roster', {}).get('entries', []):
@@ -832,24 +1357,71 @@ def analyze_trade_strategic_motives(
                 if nm and pid in player_context:
                     ctx_by_name[nm] = player_context[pid]
 
-    def _fmt_player_with_caliber(p) -> str:
+    def _p_ctx(p) -> dict:
+        if not isinstance(p, dict):
+            return ctx_by_name.get(str(p).lower(), {})
+        pid = p.get('id')
+        if pid in ctx_by_pid:
+            return ctx_by_pid[pid]
+        return ctx_by_name.get(str(p.get('name') or '').lower(), {})
+
+    def _p_status(p) -> str:
+        if not isinstance(p, dict):
+            return 'ACTIVE'
+        st = str(p.get('status_at_trade') or '').upper().strip()
+        if st:
+            return st
+        if p.get('on_bye'):
+            return 'ON_BYE'
+        inj = str(p.get('injury') or 'ACTIVE').upper().strip()
+        if inj in ('INJURY_RESERVE', 'IR'):
+            return 'IR'
+        if inj in ('OUT', 'DOUBTFUL', 'SUSPENSION', 'OUT/INACTIVE'):
+            return inj
+        return 'ACTIVE'
+
+    def _p_wk_proj(p) -> float:
+        if not isinstance(p, dict):
+            return 0.0
+        if _p_status(p) in ('ON_BYE', 'IR', 'OUT', 'DOUBTFUL', 'SUSPENSION', 'OUT/INACTIVE'):
+            return 0.0
+        if p.get('wk_proj') is not None:
+            return round(float(p.get('wk_proj') or 0.0), 1)
+        c = _p_ctx(p)
+        return round(float(c.get('season_avg', 0.0) or 0.0), 1)
+
+    def _fmt_player_with_caliber(p, include_status: bool = True) -> str:
         if not isinstance(p, dict):
             return str(p)
         nm = p['name']
         pos = p.get('pos', 'FLEX')
-        c = ctx_by_name.get(nm.lower(), {})
-        avg = c.get('season_avg', 0.0)
-        pr = c.get('pos_rank', 999)
+        c = _p_ctx(p)
+        avg = float(c.get('season_avg', 0.0) or 0.0)
+        pr = int(c.get('pos_rank', 999) or 999)
+        st = _p_status(p)
+        proj = p.get('wk_proj')
         if avg > 0 and pr <= 100 and pos in ('QB', 'RB', 'WR', 'TE'):
-            return f"{nm} ({pos}{pr}, {avg} PPG)"
-        if avg > 0:
-            return f"{nm} ({pos}, {avg} PPG)"
-        return f"{nm} ({pos})"
+            base = f"{nm} ({pos}{pr}, {avg} PPG"
+        elif avg > 0:
+            base = f"{nm} ({pos}, {avg} PPG"
+        else:
+            base = f"{nm} ({pos}"
+        if include_status:
+            if st == 'ON_BYE':
+                base += f" — ON WK {eff_wk} BYE, 0.0 proj"
+            elif st in ('IR', 'OUT', 'DOUBTFUL', 'SUSPENSION', 'OUT/INACTIVE'):
+                base += f" — {st}, 0.0 proj"
+            else:
+                if proj is not None and float(proj) > 0:
+                    base += f" — ACTIVE, Wk {eff_wk} Proj: {round(float(proj), 1)}"
+                else:
+                    base += " — ACTIVE"
+        return base + ")"
 
     a_str = ', '.join([_fmt_player_with_caliber(p) for p in a_sends])
     b_str = ', '.join([_fmt_player_with_caliber(p) for p in b_sends])
-    
-    # Specific verified league trade narratives & strategic motives
+
+    # Specific verified historical early-season narratives (only when matching exact early deals)
     if 'Brenton Strange' in all_names_str and 'Hockenson' in all_names_str:
         return {
             'tier': 'Starter / IR Stash Swap',
@@ -904,7 +1476,7 @@ def analyze_trade_strategic_motives(
     b_len = len(b_sends)
 
     # Calibrate Trade Magnitude Tier from actual player production & positional rank
-    all_traded_ctx = [ctx_by_name.get(nm.lower(), {}) for nm in (a_names + b_names)]
+    all_traded_ctx = [_p_ctx(p) for p in (a_sends + b_sends)]
     max_ppg = max((float(c.get('season_avg', 0.0) or 0.0) for c in all_traded_ctx), default=0.0)
     best_rank = min((int(c.get('pos_rank', 999) or 999) for c in all_traded_ctx), default=999)
     has_caliber_data = any(bool(c) for c in all_traded_ctx)
@@ -918,57 +1490,270 @@ def analyze_trade_strategic_motives(
     else:
         trade_tier = "Starter-Level Trade" if (a_len + b_len) >= 3 else "Depth / Role-Player Swap"
 
-    # Lookup ENTERING-THE-WEEK records & scoring profiles (never post-week spoilers!)
-    a_rec_str, b_rec_str = "", ""
-    wk_prefix = f"entering Week {entering_week} at " if entering_week else "entering at "
-    if teams and trajectories:
-        for tid, t_info in teams.items():
-            if t_info.get('owner') == a and tid in trajectories:
-                tr_a = trajectories[tid]
-                a_rec_str = f" ({wk_prefix}{tr_a['overall_w']}-{tr_a['overall_l']}, #{tr_a['pf_rank']} scoring)"
-            elif t_info.get('owner') == b and tid in trajectories:
-                tr_b = trajectories[tid]
-                b_rec_str = f" ({wk_prefix}{tr_b['overall_w']}-{tr_b['overall_l']}, #{tr_b['pf_rank']} scoring)"
+    # Lookup ENTERING-THE-WEEK records, scoring profiles, AND Monte Carlo Playoff Odds / Leverage!
+    a_po = _lookup_owner_playoff_profile(a, entering_playoff_odds or {})
+    b_po = _lookup_owner_playoff_profile(b, entering_playoff_odds or {})
 
-    # Inspect each manager's actual positional depth & sidelined/injured incumbents
-    eff_wk = week_num or entering_week or tr.get('week') or 1
-    a_need = _summarize_manager_position_need(a, b_sends, raw_data, teams, player_context, eff_wk)
-    b_need = _summarize_manager_position_need(b, a_sends, raw_data, teams, player_context, eff_wk)
+    def _fmt_entering_profile(owner_nm: str, po: dict) -> str:
+        bits = []
+        wk_prefix = f"entering Week {entering_week} at " if entering_week else "entering at "
+        if teams and trajectories:
+            for tid, t_info in teams.items():
+                if t_info.get('owner') == owner_nm and tid in trajectories:
+                    tr_o = trajectories[tid]
+                    bits.append(f"{wk_prefix}{tr_o['overall_w']}-{tr_o['overall_l']}, #{tr_o['pf_rank']} scoring")
+                    break
+        if po:
+            po_pct = float(po.get('playoff_pct', 0.0) or 0.0)
+            swing = float(po.get('leverage_swing', 0.0) or 0.0)
+            win_p = float(po.get('win_po_pct', po_pct) or po_pct)
+            loss_p = float(po.get('loss_po_pct', po_pct) or po_pct)
+            if po_pct >= 99.5:
+                bits.append(f"{po_pct:.1f}% PO odds — ALREADY CLINCHED / ±0.0% cushion")
+            elif po_pct <= 0.1 and swing <= 0.5:
+                bits.append("0.0% PO odds — Loser's Bracket / draft-priority mode")
+            elif swing >= 15.0:
+                bits.append(f"{po_pct:.1f}% PO odds — HIGH-LEVERAGE MUST-WIN (Win: {win_p:.1f}% / Loss: {loss_p:.1f}%, ±{swing:.1f}% swing)")
+            else:
+                bits.append(f"{po_pct:.1f}% PO odds (±{swing:.1f}% swing)")
+        return f" ({'; '.join(bits)})" if bits else ""
 
-    a_has_inj = any(isinstance(p, dict) and p.get('injury') in ['OUT', 'INJURY_RESERVE', 'IR', 'DOUBTFUL'] for p in a_sends)
-    b_has_inj = any(isinstance(p, dict) and p.get('injury') in ['OUT', 'INJURY_RESERVE', 'IR', 'DOUBTFUL'] for p in b_sends)
-    
-    if a_has_inj and not b_has_inj:
-        theme = "Win-Now Rental / Starter Acquisition vs. Injured Playoff Stash"
-        a_why = f"{a}{a_rec_str} moved an injured asset ({a_str}) to acquire healthy, active talent ({b_str})" + (f" — {a_need}." if a_need else " to score immediate points and survive a must-win stretch.")
-        b_why = f"{b}{b_rec_str} took on an injured player ({a_str}) at a discount to stash on IR for the late-season playoff push, sacrificing current production for playoff upside."
-        debate = f"Can {a} stay afloat with {b_str}, or will {b}'s injured stash pay off in the playoffs?"
-    elif b_has_inj and not a_has_inj:
-        theme = "Injured Playoff Stash vs. Win-Now Rental / Starter Acquisition"
-        a_why = f"{a}{a_rec_str} took on an injured player ({b_str}) to stash for a late-season playoff push, using current roster depth to absorb the downtime."
-        b_why = f"{b}{b_rec_str} moved injured {b_str} to land healthy, immediate starting points ({a_str})" + (f" — {b_need}." if b_need else " to plug lineup holes.")
-        debate = f"Did {b} give away a playoff asset too cheaply to survive the regular season?"
+    a_rec_str = _fmt_entering_profile(a, a_po)
+    b_rec_str = _fmt_entering_profile(b, b_po)
+
+    # Point-in-time pre-trade roster context (from chronological replay if provided)
+    ctx_a = pre_trade_ctx_a or _summarize_pretrade_roster_context(
+        a, a_sends, b_sends, None, raw_data, teams, player_context, eff_wk, bye_week_by_pro_team
+    )
+    ctx_b = pre_trade_ctx_b or _summarize_pretrade_roster_context(
+        b, b_sends, a_sends, None, raw_data, teams, player_context, eff_wk, bye_week_by_pro_team
+    )
+    a_need = ctx_a.get('need_summary', '')
+    b_need = ctx_b.get('need_summary', '')
+
+    # Per-player status classification (STRICTLY separating ACTIVE stars from BYE players & IR throw-ins!)
+    def _classify_side(players: list) -> dict:
+        active_p, bye_p, inj_headline, inj_throwin = [], [], [], []
+        # Identify max PPG among active/non-DST players on this side to distinguish headliners vs throw-ins
+        side_ppgs = [float(_p_ctx(p).get('season_avg', 0.0) or 0.0) for p in players]
+        side_max_ppg = max(side_ppgs, default=0.0)
+        wk_proj_sum = 0.0
+        for p in players:
+            st = _p_status(p)
+            c = _p_ctx(p)
+            avg = float(c.get('season_avg', 0.0) or 0.0)
+            pr = int(c.get('pos_rank', 999) or 999)
+            proj = _p_wk_proj(p)
+            wk_proj_sum += proj
+            if st == 'ON_BYE':
+                bye_p.append(p)
+            elif st in ('IR', 'OUT', 'DOUBTFUL', 'SUSPENSION', 'OUT/INACTIVE'):
+                is_headline = (
+                    len(players) == 1
+                    or (avg >= 10.0 and avg >= side_max_ppg * 0.65)
+                    or (pr <= 18 and side_max_ppg < 16.0)
+                )
+                if is_headline:
+                    inj_headline.append(p)
+                else:
+                    inj_throwin.append(p)
+            else:
+                active_p.append(p)
+        return {
+            'active': active_p,
+            'bye': bye_p,
+            'inj_headline': inj_headline,
+            'inj_throwin': inj_throwin,
+            'wk_proj_sum': round(wk_proj_sum, 1),
+            'positions': {p.get('pos', 'FLEX') for p in players if isinstance(p, dict)},
+        }
+
+    sa = _classify_side(a_sends)
+    sb = _classify_side(b_sends)
+    a_wk_delta = round(sb['wk_proj_sum'] - sa['wk_proj_sum'], 1)
+    b_wk_delta = round(sa['wk_proj_sum'] - sb['wk_proj_sum'], 1)
+
+    a_po_pct = float(a_po.get('playoff_pct', 50.0) or 50.0) if a_po else 50.0
+    b_po_pct = float(b_po.get('playoff_pct', 50.0) or 50.0) if b_po else 50.0
+    a_swing = float(a_po.get('leverage_swing', 0.0) or 0.0) if a_po else 0.0
+    b_swing = float(b_po.get('leverage_swing', 0.0) or 0.0) if b_po else 0.0
+
+    # Helper for throw-in IR clarification so hosts NEVER smear a depth IR tag onto healthy stars!
+    def _throwin_clarity(side_cls: dict, sender: str) -> str:
+        if not side_cls['inj_throwin'] or not side_cls['active']:
+            return ""
+        act_nms = ", ".join(p['name'] for p in side_cls['active'] if isinstance(p, dict))
+        ir_nms = ", ".join(f"{p['name']} ({_p_status(p)})" for p in side_cls['inj_throwin'] if isinstance(p, dict))
+        return f" [STATUS FACT-CHECK: {act_nms} was 100% HEALTHY/ACTIVE at trade time — ONLY depth throw-in {ir_nms} was sidelined!]"
+
+    # PRIORITY 1: High-Leverage / Bubble Win-Now Week-of Bye Offload vs. Playoff Cushion Bye Absorption
+    a_sheds_bye_for_wk = bool(sa['bye']) and a_wk_delta >= 4.0 and (a_swing >= 8.0 or (0.5 < a_po_pct < 85.0))
+    b_sheds_bye_for_wk = bool(sb['bye']) and b_wk_delta >= 4.0 and (b_swing >= 8.0 or (0.5 < b_po_pct < 85.0))
+
+    # PRIORITY 2: Positional Surplus Cash-In (e.g., trading healthy QB from a 2-3 QB surplus to upgrade scarce RB/WR!)
+    a_qb_surplus_to_skill = (
+        'QB' in sa['positions']
+        and 'QB' not in sb['positions']
+        and bool(ctx_a.get('qb_surplus_others'))
+        and any(p.get('pos') == 'QB' and _p_status(p) == 'ACTIVE' for p in a_sends if isinstance(p, dict))
+        and bool(sb['positions'] & {'RB', 'WR', 'TE'})
+    )
+    b_qb_surplus_to_skill = (
+        'QB' in sb['positions']
+        and 'QB' not in sa['positions']
+        and bool(ctx_b.get('qb_surplus_others'))
+        and any(p.get('pos') == 'QB' and _p_status(p) == 'ACTIVE' for p in b_sends if isinstance(p, dict))
+        and bool(sa['positions'] & {'RB', 'WR', 'TE'})
+    )
+
+    if a_sheds_bye_for_wk and not b_sheds_bye_for_wk:
+        bye_nms = ", ".join(p['name'] for p in sa['bye'] if isinstance(p, dict))
+        b_is_cushioned = (b_po_pct >= 85.0)
+        theme = (
+            f"High-Leverage Week {eff_wk} Win-Now Push vs. Playoff-Cushion Bye Absorption"
+            if b_is_cushioned
+            else f"High-Leverage Week {eff_wk} Win-Now Push vs. Rest-of-Season Bye-Week Stash"
+        )
+        a_why = (
+            f"{a}{a_rec_str} sold out for immediate Week {eff_wk} upside (+{a_wk_delta} net Week {eff_wk} projected pts)! "
+            f"Couldn't afford {bye_nms} sitting on a Week {eff_wk} BYE (0.0 proj) in a pivotal week, so moved {a_str} to land active Week {eff_wk} firepower ({b_str})"
+            + (f" — {a_need}." if a_need else ".")
+            + _throwin_clarity(sa, a)
+        )
+        if b_is_cushioned:
+            b_why = (
+                f"{b}{b_rec_str} was already sitting comfortably in the playoffs ({b_po_pct:.1f}% PO odds, ±{b_swing:.1f}% swing), "
+                f"giving them the luxury to absorb {bye_nms}'s Week {eff_wk} bye (giving up {abs(b_wk_delta)} immediate Week {eff_wk} proj pts) "
+                f"to stockpile superior rest-of-season / playoff firepower ({a_str})!"
+            )
+            debate = (
+                f"Classic deadline leverage play: did {a} make the exact right win-now gamble shedding {bye_nms}'s Week {eff_wk} bye to save their season, "
+                f"or did {b} exploit their playoff cushion to build a December juggernaut?"
+            )
+        else:
+            b_why = (
+                f"{b}{b_rec_str} gambled on superior rest-of-season talent ({a_str}), willing to eat {bye_nms}'s Week {eff_wk} bye "
+                f"(sacrificing {abs(b_wk_delta)} immediate Week {eff_wk} proj pts) to buy low on upside for the final stretch."
+            )
+            debate = (
+                f"Classic deadline clash of timelines: did {a} make the smart survival call offloading {bye_nms}'s Week {eff_wk} bye for immediate points, "
+                f"or did {b} steal the higher-ceiling talent for the stretch run?"
+            )
+    elif b_sheds_bye_for_wk and not a_sheds_bye_for_wk:
+        bye_nms = ", ".join(p['name'] for p in sb['bye'] if isinstance(p, dict))
+        a_is_cushioned = (a_po_pct >= 85.0)
+        theme = (
+            f"Playoff-Cushion Bye Absorption vs. High-Leverage Week {eff_wk} Win-Now Push"
+            if a_is_cushioned
+            else f"Rest-of-Season Bye-Week Stash vs. High-Leverage Week {eff_wk} Win-Now Push"
+        )
+        if a_is_cushioned:
+            a_why = (
+                f"{a}{a_rec_str} was already sitting comfortably in the playoffs ({a_po_pct:.1f}% PO odds, ±{a_swing:.1f}% swing), "
+                f"giving them the luxury to absorb {bye_nms}'s Week {eff_wk} bye (sacrificing {abs(a_wk_delta)} Week {eff_wk} proj pts) "
+                f"to land elite rest-of-season / playoff firepower ({b_str})!"
+            )
+            debate = (
+                f"Classic deadline leverage play: did {b} make the pragmatic survival call offloading {bye_nms}'s Week {eff_wk} bye for immediate points, "
+                f"or did {a} weaponize their playoff cushion to fleece a desperate contender?"
+            )
+        else:
+            a_why = (
+                f"{a}{a_rec_str} gambled on superior rest-of-season talent ({b_str}), willing to absorb {bye_nms}'s Week {eff_wk} bye "
+                f"(sacrificing {abs(a_wk_delta)} immediate Week {eff_wk} proj pts) to buy low on upside for the stretch run."
+            )
+            debate = (
+                f"Classic deadline clash of timelines: did {b} make the pragmatic survival call offloading {bye_nms}'s Week {eff_wk} bye for immediate points, "
+                f"or did {a} steal the higher-ceiling talent for the final stretch?"
+            )
+        b_why = (
+            f"{b}{b_rec_str} sold out for immediate Week {eff_wk} upside (+{b_wk_delta} net Week {eff_wk} projected pts)! "
+            f"Couldn't survive {bye_nms} sitting on a Week {eff_wk} BYE (0.0 proj) in a must-win spot, so shipped {b_str} for active Week {eff_wk} starters ({a_str})"
+            + (f" — {b_need}." if b_need else ".")
+            + _throwin_clarity(sb, b)
+        )
+    elif a_qb_surplus_to_skill and not b_qb_surplus_to_skill:
+        surp_qbs = ", ".join(ctx_a['qb_surplus_others'])
+        acq_pos_lbl = "RB (a massive-premium scarce position in a 16-team league)" if 'RB' in sb['positions'] else "skill-position firepower"
+        b_qb_pre = ", ".join(ctx_b.get('qb_room_pre') or [])
+        theme = "1-QB Surplus Cash-In for Premium Positional Upgrade"
+        a_why = (
+            f"{a}{a_rec_str} dealt from a clear 1-QB surplus — already rostering {surp_qbs} alongside their traded QB — "
+            f"cashing in excess QB value ({a_str}) to upgrade {acq_pos_lbl} with {b_str}"
+            + (f" ({a_need})." if a_need else ".")
+            + _throwin_clarity(sa, a)
+        )
+        b_why = (
+            f"{b}{b_rec_str} paid up from {b_str} to land an immediate healthy QB upgrade ({a_str})"
+            + (f" — upgrading a pre-trade QB room of {b_qb_pre}" if b_qb_pre else "")
+            + (" to fuel a high-leverage playoff push." if b_swing >= 15.0 else " to stabilize the quarterback slot.")
+            + _throwin_clarity(sa, a)
+        )
+        debate = (
+            f"In a 16-team 1-QB league, did {a} make the savvy move converting surplus QB depth ({surp_qbs} still rostered) into {acq_pos_lbl}, "
+            f"or did {b} steal the franchise QB that tilts the playoff bracket?"
+        )
+    elif b_qb_surplus_to_skill and not a_qb_surplus_to_skill:
+        surp_qbs = ", ".join(ctx_b['qb_surplus_others'])
+        acq_pos_lbl = "RB (a massive-premium scarce position in a 16-team league)" if 'RB' in sa['positions'] else "skill-position firepower"
+        a_qb_pre = ", ".join(ctx_a.get('qb_room_pre') or [])
+        theme = "Premium Positional Upgrade vs. 1-QB Surplus Cash-In"
+        a_why = (
+            f"{a}{a_rec_str} traded {a_str} to land an immediate healthy QB upgrade ({b_str})"
+            + (f" — upgrading a pre-trade QB room of {a_qb_pre}" if a_qb_pre else "")
+            + (f" ({a_need})." if a_need else ".")
+            + _throwin_clarity(sb, b)
+        )
+        b_why = (
+            f"{b}{b_rec_str} dealt from a clear 1-QB surplus — already rostering {surp_qbs} alongside their traded QB — "
+            f"converting spare QB value ({b_str}) into {acq_pos_lbl} ({a_str})"
+            + (f" ({b_need})." if b_need else ".")
+            + _throwin_clarity(sb, b)
+        )
+        debate = (
+            f"Did {b} play the 16-team positional scarcity game right by turning surplus QB depth ({surp_qbs} still rostered) into {acq_pos_lbl}, "
+            f"or did {a} win the deal landing the stronger quarterback?"
+        )
+    elif sa['inj_headline'] and not sb['inj_headline']:
+        inj_nms = ", ".join(f"{p['name']} ({_p_status(p)})" for p in sa['inj_headline'] if isinstance(p, dict))
+        theme = "Win-Now Healthy Starter Acquisition vs. Injured Playoff Stash"
+        a_why = f"{a}{a_rec_str} moved sidelined {inj_nms} (package: {a_str}) to acquire healthy, active Week {eff_wk} talent ({b_str})" + (f" — {a_need}." if a_need else " to score immediate points.")
+        b_why = f"{b}{b_rec_str} took on sidelined {inj_nms} at a discount as an IR playoff stash, sacrificing immediate Week {eff_wk} production for December upside."
+        debate = f"Can {a} capitalize with {b_str}, or will {b}'s injured stash ({inj_nms}) pay off in the playoffs?"
+    elif sb['inj_headline'] and not sa['inj_headline']:
+        inj_nms = ", ".join(f"{p['name']} ({_p_status(p)})" for p in sb['inj_headline'] if isinstance(p, dict))
+        theme = "Injured Playoff Stash vs. Win-Now Healthy Starter Acquisition"
+        a_why = f"{a}{a_rec_str} took on sidelined {inj_nms} to stash for the playoff stretch, using roster cushion to absorb the downtime."
+        b_why = f"{b}{b_rec_str} moved sidelined {inj_nms} (package: {b_str}) to land healthy, immediate starting points ({a_str})" + (f" — {b_need}." if b_need else " to plug lineup holes.")
+        debate = f"Did {b} sell {inj_nms} too cheaply for immediate points, or did they have no choice?"
     elif a_len > b_len:
         theme = f"Consolidation Trade ({a_len}-for-{b_len} Upgrade)"
-        a_why = f"{a}{a_rec_str} bundled multiple depth assets ({a_str}) to consolidate into an upgraded starter ({b_str})" + (f" ({a_need})." if a_need else " to boost starting lineup firepower.")
-        b_why = f"{b}{b_rec_str} parted with {b_str} to restock depth and patch lineup holes with {a_str}" + (f" ({b_need})." if b_need else ".")
+        a_why = f"{a}{a_rec_str} bundled multiple pieces ({a_str}) to consolidate into {b_str}" + (f" ({a_need})." if a_need else " to boost starting lineup firepower.") + _throwin_clarity(sa, a)
+        b_why = f"{b}{b_rec_str} parted with {b_str} to restock depth and patch lineup holes with {a_str}" + (f" ({b_need})." if b_need else ".") + _throwin_clarity(sb, b)
         debate = f"Did {a} sacrifice too much depth, or did {b} give up the best player in the deal?"
     elif b_len > a_len:
         theme = f"Depth Replenishment ({b_len}-for-{a_len} Multi-Asset Haul)"
-        a_why = f"{a}{a_rec_str} traded {a_str} to acquire multiple pieces ({b_str})" + (f" — {a_need}." if a_need else " to patch lineup holes and survive bye weeks.")
-        b_why = f"{b}{b_rec_str} packaged multiple pieces ({b_str}) to target {a_str}" + (f" ({b_need})." if b_need else ".")
+        a_why = f"{a}{a_rec_str} traded {a_str} to acquire multiple pieces ({b_str})" + (f" — {a_need}." if a_need else " to patch lineup holes and cover weekly matchups.") + _throwin_clarity(sa, a)
+        b_why = f"{b}{b_rec_str} packaged multiple pieces ({b_str}) to target {a_str}" + (f" ({b_need})." if b_need else ".") + _throwin_clarity(sb, b)
         debate = f"Did {b} consolidate successfully, or does {a}'s multi-piece haul provide better weekly floor?"
     else:
         is_depth_deal = trade_tier.startswith("Depth / Role-Player")
         theme = "Mutual Emergency Depth & Spot-Start Swap" if (is_depth_deal and (a_need or b_need)) else (
             "Role-Player Depth Swap" if is_depth_deal else "Positional Need & Lineup Realignment"
         )
-        a_why = f"{a}{a_rec_str} acquired {b_str}" + (f" as emergency coverage: {a_need}." if a_need else " to address a positional depth need or bye-week crunch.")
-        b_why = f"{b}{b_rec_str} acquired {a_str}" + (f" as emergency coverage: {b_need}." if b_need else " to rebalance roster depth and cover weekly matchups.")
+        a_why = f"{a}{a_rec_str} acquired {b_str}" + (f" to address roster need: {a_need}." if a_need else " to rebalance positional depth and weekly matchups.") + _throwin_clarity(sa, a)
+        b_why = f"{b}{b_rec_str} acquired {a_str}" + (f" to address roster need: {b_need}." if b_need else " to rebalance positional depth and cover weekly matchups.") + _throwin_clarity(sb, b)
         debate = (
             "Pragmatic role-player swap driven by real roster crunches—who got the better immediate fill-in without overpaying?"
             if is_depth_deal
-            else "A classic one-for-one positional swap: which manager got the bigger immediate upgrade?"
+            else "A classic positional swap: which manager got the bigger upgrade for their roster situation?"
+        )
+
+    wk_impact = ""
+    if abs(a_wk_delta) >= 2.0 or sa['bye'] or sb['bye']:
+        wk_impact = (
+            f"{a}: {'+' if a_wk_delta >= 0 else ''}{a_wk_delta} net Wk {eff_wk} Proj ({sb['wk_proj_sum']} in vs {sa['wk_proj_sum']} out) | "
+            f"{b}: {'+' if b_wk_delta >= 0 else ''}{b_wk_delta} net Wk {eff_wk} Proj ({sa['wk_proj_sum']} in vs {sb['wk_proj_sum']} out)"
         )
 
     return {
@@ -976,27 +1761,92 @@ def analyze_trade_strategic_motives(
         'theme': theme,
         'owner_a_why': a_why,
         'owner_b_why': b_why,
-        'debate': debate
+        'debate': debate,
+        'wk_proj_impact': wk_impact,
+        'pre_trade_a_snap': ctx_a.get('pos_snapshot', ''),
+        'pre_trade_b_snap': ctx_b.get('pos_snapshot', ''),
+        'a_entering_profile': a_rec_str.strip(' ()'),
+        'b_entering_profile': b_rec_str.strip(' ()'),
     }
 
+
 def format_in_depth_trade(tr: dict) -> str:
-    """Formats an individual trade into an analytical, calibrated segment for Act 1."""
+    """Formats an individual trade into an analytical, point-in-time accurate segment for Act 1."""
     a = tr['owner_a']
     b = tr['owner_b']
     wk = tr.get('week', '?')
-    a_str = ', '.join([f"{p['name']} ({p.get('pos', 'FLEX')})" if isinstance(p, dict) else p for p in tr['a_sends']])
-    b_str = ', '.join([f"{p['name']} ({p.get('pos', 'FLEX')})" if isinstance(p, dict) else p for p in tr['b_sends']])
+    ts_ct = tr.get('timestamp_ct', '')
+    ts_lbl = f", {ts_ct}" if ts_ct else ""
+
+    def _fmt_item(p) -> str:
+        if not isinstance(p, dict):
+            return str(p)
+        nm = p.get('name', '?')
+        pos = p.get('pos', 'FLEX')
+        st = str(p.get('status_at_trade') or '').upper().strip()
+        proj = p.get('wk_proj')
+        if st == 'ON_BYE':
+            st_lbl = f"ON WK {wk} BYE, 0.0 proj"
+        elif st in ('IR', 'OUT', 'DOUBTFUL', 'SUSPENSION', 'OUT/INACTIVE'):
+            st_lbl = f"{st}, 0.0 proj"
+        elif proj is not None and float(proj) > 0:
+            st_lbl = f"ACTIVE, Wk {wk} Proj: {round(float(proj), 1)}"
+        else:
+            st_lbl = "ACTIVE"
+        return f"{nm} ({pos} — {st_lbl})"
+
+    a_str = ', '.join([_fmt_item(p) for p in tr['a_sends']])
+    b_str = ', '.join([_fmt_item(p) for p in tr['b_sends']])
     an = tr.get('analysis', {})
     tier = an.get('tier', 'Positional Swap')
-    
-    out = f"#### 🔄 Trade (Week {wk}): {a} <---> {b} [{an.get('theme', 'Positional Swap')}]\n"
+
+    out = f"#### 🔄 Trade (Week {wk}{ts_lbl}): {a} <---> {b} [{an.get('theme', 'Positional Swap')}]\n"
     out += f"- **Trade Magnitude:** {tier}\n"
     out += f"- **{a} acquired:** {b_str} (from {b})\n"
     out += f"- **{b} acquired:** {a_str} (from {a})\n"
+    if an.get('wk_proj_impact'):
+        out += f"- **Immediate Week {wk} Points Impact:** {an['wk_proj_impact']}\n"
+    pre_bits = []
+    if an.get('pre_trade_a_snap'):
+        pre_bits.append(f"{a} pre-trade: {an['pre_trade_a_snap']}")
+    if an.get('pre_trade_b_snap'):
+        pre_bits.append(f"{b} pre-trade: {an['pre_trade_b_snap']}")
+    if pre_bits:
+        out += f"- **Point-in-Time Pre-Trade Rosters:** {' || '.join(pre_bits)}\n"
+    if tr.get('multi_hop_notes'):
+        out += f"- **Multi-Hop Trade Chain:** {'; '.join(tr['multi_hop_notes'])}\n"
     out += f"- **Why {a} made the move:** {an.get('owner_a_why', 'Addressed positional depth.')}\n"
     out += f"- **Why {b} made the move:** {an.get('owner_b_why', 'Acquired roster depth.')}\n"
     out += f"- **Host Debate & Trade Grade:** {an.get('debate', 'Debate who won!')}\n\n"
     return out
+
+
+def _lookup_missing_espn_players(season: int, player_ids: list, cookies: dict) -> dict:
+    """Fallback lookup via ESPN `kona_player_info` for traded players dropped before week-end snapshots."""
+    out = {}
+    missing = [int(pid) for pid in set(player_ids or []) if pid is not None]
+    if not missing:
+        return out
+    pos_map = {1: 'QB', 2: 'RB', 3: 'WR', 4: 'TE', 5: 'K', 16: 'D/ST'}
+    try:
+        url = f"https://lm-api-reads.fantasy.espn.com/apis/v3/games/ffl/seasons/{season}/players?view=players_wl"
+        hdr = {"x-fantasy-filter": json.dumps({"players": {"filterIds": {"value": missing}, "limit": len(missing) + 5}})}
+        r = requests.get(url, cookies=cookies or {}, headers=hdr, timeout=10)
+        if r.status_code == 200:
+            for pl in r.json() or []:
+                pid = pl.get('id')
+                if pid is not None:
+                    out[int(pid)] = {
+                        'id': int(pid),
+                        'name': pl.get('fullName', f"Player {pid}"),
+                        'pos': pos_map.get(pl.get('defaultPositionId', 0), 'FLEX'),
+                        'pro_team_id': pl.get('proTeamId'),
+                        'raw_injury': pl.get('injuryStatus', 'ACTIVE'),
+                    }
+    except Exception:
+        pass
+    return out
+
 
 def fetch_league_trades(
     raw_data: dict,
@@ -1007,97 +1857,303 @@ def fetch_league_trades(
     trajectories: dict = None,
     entering_week: int = None,
     player_context: dict = None,
+    entering_playoff_odds: dict = None,
 ) -> list:
-    """Pulls verified trades via multi-week roster reconciliation diffing with disk caching and strategic motive analysis."""
+    """
+    Pulls AUTHORITATIVE executed trades from ESPN's `kona_league_communication`
+    (`ACTIVITY_TRANSACTIONS`, `messageTypeId == 244`) with point-in-time per-player
+    bye/projection/injury resolution, same-week multi-hop lineage tracking, and
+    chronological pre-trade roster replay. Falls back to roster-diffing ONLY if the
+    activity feed is unreachable.
+    """
     cache_path = Path(__file__).resolve().parent / f"trade_history_{season}.json"
-    cached_trades = []
-    cached_weeks = set()
-    
-    if cache_path.exists():
-        try:
-            with open(cache_path, 'r') as cf:
-                data = json.load(cf)
-                cached_trades = data.get('trades', [])
-                for tr in cached_trades:
-                    cached_weeks.add(tr.get('week', 0))
-        except Exception:
-            cached_trades = []
-            cached_weeks = set()
+    sched_meta = fetch_pro_team_schedule_metadata(season)
+    bye_map = sched_meta.get('bye_week_by_pro_team') or {}
+    week_end_ms = sched_meta.get('week_end_ms') or {}
+
+    # 1. Primary authoritative source: ESPN kona_league_communication (messageTypeId == 244)
+    activity_topics = fetch_espn_activity_trade_topics(str(ESPN_LEAGUE_ID), season, cookies)
+    authoritative_trades = parse_espn_activity_trades(
+        activity_topics,
+        teams,
+        week_end_ms=week_end_ms,
+        fallback_week=current_week,
+    )
 
     max_target_week = current_week + 1
-    needs_scan = False
-    for w in range(2, max_target_week + 1):
-        if w not in cached_weeks:
-            needs_scan = True
-            break
+    all_raw = {current_week: raw_data}
 
-    if needs_scan or not cached_trades:
-        all_raw = {current_week: raw_data}
-        for w in range(1, max_target_week + 1):
-            if w == current_week: continue
+    def _ensure_week_raw(wk: int):
+        if wk < 1 or wk in all_raw:
+            return
+        try:
+            all_raw[wk] = fetch_espn_week_data(ESPN_LEAGUE_ID, str(season), wk, ESPN_S2, ESPN_SWID)
+        except Exception:
+            pass
+
+    def _extract_week_player_index(raw: dict, target_wk: int) -> dict:
+        pos_map = {1: 'QB', 2: 'RB', 3: 'WR', 4: 'TE', 5: 'K', 16: 'D/ST'}
+        idx = {}
+        for t in (raw or {}).get('teams', []):
+            for e in t.get('roster', {}).get('entries', []):
+                pl = e.get('playerPoolEntry', {}).get('player', {})
+                pid = pl.get('id')
+                if pid is None:
+                    continue
+                wk_proj = None
+                wk_pts = None
+                for s in pl.get('stats', []):
+                    if s.get('scoringPeriodId') == target_wk:
+                        if s.get('statSourceId') == 1:
+                            wk_proj = round(float(s.get('appliedTotal', 0.0) or 0.0), 2)
+                        elif s.get('statSourceId') == 0:
+                            wk_pts = round(float(s.get('appliedTotal', 0.0) or 0.0), 2)
+                idx[int(pid)] = {
+                    'id': int(pid),
+                    'name': pl.get('fullName', f"Player {pid}"),
+                    'pos': pos_map.get(pl.get('defaultPositionId', 0), 'FLEX'),
+                    'pro_team_id': pl.get('proTeamId'),
+                    'raw_injury': pl.get('injuryStatus', 'ACTIVE'),
+                    'slot': e.get('lineupSlotId', 20),
+                    'wk_proj': wk_proj,
+                    'wk_pts': wk_pts,
+                    'entry': e,
+                }
+        return idx
+
+    cached_trades = []
+    if authoritative_trades:
+        # Fetch only the weeks touched by trades (plus w-1 pre-trade rosters for recent weeks!)
+        needed_weeks = set()
+        for tr in authoritative_trades:
+            tw = int(tr.get('week') or current_week)
+            needed_weeks.add(tw)
+            if tw > 1:
+                needed_weeks.add(tw - 1)
+        for wk in sorted(needed_weeks):
+            if wk <= max_target_week:
+                _ensure_week_raw(wk)
+
+        week_idx_cache: dict = {}
+        global_pmeta: dict = {}
+        for wk, raw_w in all_raw.items():
+            w_idx = _extract_week_player_index(raw_w, wk)
+            week_idx_cache[wk] = w_idx
+            for pid, info in w_idx.items():
+                if pid not in global_pmeta:
+                    global_pmeta[pid] = info
+
+        # Identify any player IDs missing from all fetched weekly rosters (e.g. mid-week drop/add)
+        unresolved_pids = []
+        for tr in authoritative_trades:
+            for side in ('a_sends', 'b_sends'):
+                for p in tr.get(side, []):
+                    pid = int(p['id'])
+                    if pid not in global_pmeta:
+                        unresolved_pids.append(pid)
+        if unresolved_pids:
+            fallback_meta = _lookup_missing_espn_players(season, unresolved_pids, cookies)
+            global_pmeta.update(fallback_meta)
+
+        # Enrich every traded player with exact POINT-IN-TIME status for that trade's week!
+        for tr in authoritative_trades:
+            tw = int(tr.get('week') or current_week)
+            idx_curr = week_idx_cache.get(tw) or _extract_week_player_index(all_raw.get(tw), tw)
+            idx_prev = week_idx_cache.get(tw - 1) or _extract_week_player_index(all_raw.get(tw - 1), tw)
+            for side in ('a_sends', 'b_sends'):
+                enriched_side = []
+                for p in tr.get(side, []):
+                    pid = int(p['id'])
+                    mc = idx_curr.get(pid) or {}
+                    mp = idx_prev.get(pid) or {}
+                    mg = global_pmeta.get(pid) or {}
+                    name = mc.get('name') or mp.get('name') or mg.get('name') or f"Player {pid}"
+                    pos = mc.get('pos') or mp.get('pos') or mg.get('pos') or 'FLEX'
+                    pro_tid = mc.get('pro_team_id') if mc.get('pro_team_id') is not None else (
+                        mp.get('pro_team_id') if mp.get('pro_team_id') is not None else mg.get('pro_team_id')
+                    )
+                    on_bye = bool(pro_tid is not None and bye_map.get(int(pro_tid)) == tw)
+                    wk_proj = mc.get('wk_proj')
+                    wk_pts = mc.get('wk_pts')
+                    raw_inj = mc.get('raw_injury') or mp.get('raw_injury') or mg.get('raw_injury') or 'ACTIVE'
+                    prev_slot = mp.get('slot')
+                    pit_status = resolve_point_in_time_player_status(
+                        on_bye=on_bye,
+                        wk_proj=wk_proj,
+                        wk_pts=wk_pts,
+                        raw_injury=raw_inj,
+                        prev_slot=prev_slot,
+                    )
+                    enriched_side.append({
+                        'id': pid,
+                        'name': name,
+                        'pos': pos,
+                        'pro_team_id': pro_tid,
+                        'on_bye': on_bye,
+                        'wk_proj': wk_proj if wk_proj is not None else (0.0 if on_bye else None),
+                        'status_at_trade': pit_status,
+                        'injury': pit_status,
+                    })
+                tr[side] = enriched_side
+
+        annotate_same_week_multi_hop_chains(authoritative_trades)
+        cached_trades = authoritative_trades
+        try:
+            with open(cache_path, 'w') as cf:
+                json.dump(
+                    {'season': season, 'schema_version': 2, 'source': 'espn_activity_244', 'trades': cached_trades},
+                    cf,
+                    indent=2,
+                )
+        except Exception:
+            pass
+    else:
+        # Fallback ONLY if ESPN activity feed failed/returned empty: load cache or roster-diff
+        cached_weeks = set()
+        if cache_path.exists():
             try:
-                all_raw[w] = fetch_espn_week_data(ESPN_LEAGUE_ID, str(season), w, ESPN_S2, ESPN_SWID)
+                with open(cache_path, 'r') as cf:
+                    data = json.load(cf)
+                    cached_trades = data.get('trades', [])
+                    for tr in cached_trades:
+                        cached_weeks.add(tr.get('week', 0))
             except Exception:
-                pass
+                cached_trades = []
+                cached_weeks = set()
 
-        def get_roster_dict(raw):
-            rosters = {}
-            player_info = {}
-            for t in raw.get('teams', []):
-                tid = t['id']
-                rosters[tid] = {}
-                for e in t.get('roster', {}).get('entries', []):
-                    p = e.get('playerPoolEntry', {}).get('player', {})
-                    pid = p.get('id')
-                    pos_id = p.get('defaultPositionId', 0)
-                    pos_name = {1: 'QB', 2: 'RB', 3: 'WR', 4: 'TE', 5: 'K', 16: 'D/ST'}.get(pos_id, 'FLEX')
-                    name = p.get('fullName', f"Player {pid}")
-                    injury = p.get('injuryStatus', 'ACTIVE')
-                    rosters[tid][pid] = name
-                    player_info[pid] = {'id': pid, 'name': name, 'pos': pos_name, 'injury': injury}
-            return rosters, player_info
+        needs_scan = any(w not in cached_weeks for w in range(2, max_target_week + 1))
+        if needs_scan or not cached_trades:
+            for w in range(1, max_target_week + 1):
+                _ensure_week_raw(w)
 
-        discovered_trades = []
-        for w in range(2, max(all_raw.keys()) + 1):
-            if w not in all_raw or (w - 1) not in all_raw: continue
-            r_prev, info_prev = get_roster_dict(all_raw[w - 1])
-            r_curr, info_curr = get_roster_dict(all_raw[w])
-            
-            all_tids = list(r_curr.keys())
-            for i in range(len(all_tids)):
-                for j in range(i + 1, len(all_tids)):
-                    t1, t2 = all_tids[i], all_tids[j]
-                    t1_sends = [info_prev.get(pid, {'name': name, 'pos': 'FLEX', 'injury': 'ACTIVE'}) for pid, name in r_prev[t1].items() if pid in r_curr[t2]]
-                    t2_sends = [info_prev.get(pid, {'name': name, 'pos': 'FLEX', 'injury': 'ACTIVE'}) for pid, name in r_prev[t2].items() if pid in r_curr[t1]]
-                    if t1_sends and t2_sends:
-                        owner_1 = teams.get(t1, {}).get('owner', f"Team {t1}")
-                        owner_2 = teams.get(t2, {}).get('owner', f"Team {t2}")
-                        discovered_trades.append({
-                            'week': w,
-                            'owner_a': owner_1,
-                            'owner_b': owner_2,
-                            'a_sends': t1_sends,
-                            'b_sends': t2_sends
-                        })
-        if discovered_trades:
-            cached_trades = discovered_trades
-            try:
-                with open(cache_path, 'w') as cf:
-                    json.dump({'season': season, 'trades': cached_trades}, cf, indent=2)
-            except Exception:
-                pass
+            def get_roster_dict(raw):
+                rosters = {}
+                player_info = {}
+                for t in (raw or {}).get('teams', []):
+                    tid = t['id']
+                    rosters[tid] = {}
+                    for e in t.get('roster', {}).get('entries', []):
+                        p = e.get('playerPoolEntry', {}).get('player', {})
+                        pid = p.get('id')
+                        pos_id = p.get('defaultPositionId', 0)
+                        pos_name = {1: 'QB', 2: 'RB', 3: 'WR', 4: 'TE', 5: 'K', 16: 'D/ST'}.get(pos_id, 'FLEX')
+                        name = p.get('fullName', f"Player {pid}")
+                        injury = p.get('injuryStatus', 'ACTIVE')
+                        rosters[tid][pid] = name
+                        player_info[pid] = {'id': pid, 'name': name, 'pos': pos_name, 'injury': injury}
+                return rosters, player_info
 
-    # Enrich each trade with roster-aware strategic motives (using ENTERING-THE-WEEK records & live roster depth!)
+            discovered_trades = []
+            for w in range(2, max(all_raw.keys()) + 1):
+                if w not in all_raw or (w - 1) not in all_raw:
+                    continue
+                r_prev, info_prev = get_roster_dict(all_raw[w - 1])
+                r_curr, _ = get_roster_dict(all_raw[w])
+                all_tids = list(r_curr.keys())
+                for i in range(len(all_tids)):
+                    for j in range(i + 1, len(all_tids)):
+                        t1, t2 = all_tids[i], all_tids[j]
+                        t1_sends = [info_prev.get(pid, {'name': name, 'pos': 'FLEX', 'injury': 'ACTIVE'}) for pid, name in r_prev[t1].items() if pid in r_curr[t2]]
+                        t2_sends = [info_prev.get(pid, {'name': name, 'pos': 'FLEX', 'injury': 'ACTIVE'}) for pid, name in r_prev[t2].items() if pid in r_curr[t1]]
+                        if t1_sends and t2_sends:
+                            discovered_trades.append({
+                                'week': w,
+                                'team_a_id': t1,
+                                'team_b_id': t2,
+                                'owner_a': teams.get(t1, {}).get('owner', f"Team {t1}"),
+                                'owner_b': teams.get(t2, {}).get('owner', f"Team {t2}"),
+                                'a_sends': t1_sends,
+                                'b_sends': t2_sends,
+                                'source': 'roster_diff_fallback',
+                            })
+            if discovered_trades:
+                cached_trades = discovered_trades
+
+    # 2. Chronological Pre-Trade Roster Replay per week + Strategic Motive Analysis!
+    trades_by_wk: dict = {}
     for tr in cached_trades:
-        tr['analysis'] = analyze_trade_strategic_motives(
-            tr,
-            teams,
-            trajectories,
-            entering_week=entering_week,
-            raw_data=raw_data,
-            player_context=player_context,
-            week_num=current_week,
-        )
+        trades_by_wk.setdefault(int(tr.get('week') or current_week), []).append(tr)
+
+    # Index global entry templates by player_id so mid-week traded players can move cleanly in replay
+    entry_by_pid: dict = {}
+    for _rw in all_raw.values():
+        for t in (_rw or {}).get('teams', []):
+            for e in t.get('roster', {}).get('entries', []):
+                pid = e.get('playerPoolEntry', {}).get('player', {}).get('id')
+                if pid is not None and int(pid) not in entry_by_pid:
+                    entry_by_pid[int(pid)] = e
+
+    for wk, wk_trades in sorted(trades_by_wk.items()):
+        wk_trades.sort(key=lambda x: (int(x.get('timestamp_ms') or 0), str(x.get('topic_id') or '')))
+        pre_raw = all_raw.get(wk - 1) if wk > 1 else None
+        curr_raw = all_raw.get(wk) or raw_data
+
+        # Build mutable per-team roster map (`tid -> {pid: entry}`) seeded from end of Week w-1
+        sim_rosters: dict = {}
+        if pre_raw:
+            for t in pre_raw.get('teams', []):
+                tid = int(t['id'])
+                sim_rosters[tid] = {}
+                for e in t.get('roster', {}).get('entries', []):
+                    pid = e.get('playerPoolEntry', {}).get('player', {}).get('id')
+                    if pid is not None:
+                        sim_rosters[tid][int(pid)] = e
+
+        for tr in wk_trades:
+            ta = tr.get('team_a_id')
+            tb = tr.get('team_b_id')
+            if ta is None or tb is None:
+                for tid, t_info in (teams or {}).items():
+                    if ta is None and t_info.get('owner') == tr.get('owner_a'):
+                        ta = tid
+                    if tb is None and t_info.get('owner') == tr.get('owner_b'):
+                        tb = tid
+
+            pre_entries_a = list(sim_rosters[int(ta)].values()) if (ta is not None and int(ta) in sim_rosters) else None
+            pre_entries_b = list(sim_rosters[int(tb)].values()) if (tb is not None and int(tb) in sim_rosters) else None
+
+            pre_ctx_a = _summarize_pretrade_roster_context(
+                tr['owner_a'], tr['a_sends'], tr['b_sends'],
+                pre_raw, curr_raw, teams, player_context, wk,
+                bye_week_by_pro_team=bye_map,
+                pre_trade_entries=pre_entries_a,
+            )
+            pre_ctx_b = _summarize_pretrade_roster_context(
+                tr['owner_b'], tr['b_sends'], tr['a_sends'],
+                pre_raw, curr_raw, teams, player_context, wk,
+                bye_week_by_pro_team=bye_map,
+                pre_trade_entries=pre_entries_b,
+            )
+
+            tr['analysis'] = analyze_trade_strategic_motives(
+                tr,
+                teams,
+                trajectories,
+                entering_week=entering_week,
+                raw_data=curr_raw,
+                player_context=player_context,
+                week_num=wk,
+                entering_playoff_odds=entering_playoff_odds if wk in (current_week, current_week + 1) else None,
+                pre_trade_ctx_a=pre_ctx_a,
+                pre_trade_ctx_b=pre_ctx_b,
+                bye_week_by_pro_team=bye_map,
+            )
+
+            # Advance sequential simulated rosters so subsequent same-week trades see exact updated rosters!
+            if ta is not None and tb is not None and int(ta) in sim_rosters and int(tb) in sim_rosters:
+                ita, itb = int(ta), int(tb)
+                for p in tr.get('a_sends', []):
+                    pid = p.get('id') if isinstance(p, dict) else None
+                    if pid is not None:
+                        ent = sim_rosters[ita].pop(int(pid), None) or entry_by_pid.get(int(pid))
+                        if ent is not None:
+                            sim_rosters[itb][int(pid)] = ent
+                for p in tr.get('b_sends', []):
+                    pid = p.get('id') if isinstance(p, dict) else None
+                    if pid is not None:
+                        ent = sim_rosters[itb].pop(int(pid), None) or entry_by_pid.get(int(pid))
+                        if ent is not None:
+                            sim_rosters[ita][int(pid)] = ent
 
     return cached_trades
 
@@ -3048,13 +4104,27 @@ def generate_payload(season: int, week_num: int):
                     'tenure': ''
                 }
 
+    # Compute ENTERING-THE-WEEK Monte Carlo playoff odds BEFORE trade analysis so Act 1
+    # knows every manager's exact pre-game Playoff % and Win/Loss leverage swing!
+    entering_playoff_odds = (
+        simulate_league_playoff_odds_from_espn(
+            raw_data,
+            week_num - 1,
+            n_sims=4000,
+            use_optimal_weekly_lineups=False,
+            season=season,
+        )
+        if 2 <= week_num <= 14
+        else {}
+    )
     trades = fetch_league_trades(
         raw_data, week_num, season, cookies, teams, entering_trajectories,
         entering_week=week_num, player_context=player_context,
+        entering_playoff_odds=entering_playoff_odds,
     )
     # Enrich player_context with exact trade provenance (`acquired_via_trade_week`, `acquired_from_owner`)
-    # Match by BOTH player ID AND normalized player name (since cached `trade_history_{season}.json`
-    # may store only `name`/`pos`/`injury` without `id`) so traded players are NEVER mislabeled as Waiver/FA!
+    # Match by BOTH player ID AND normalized player name, sorted chronologically so multi-hop
+    # flips always credit the exact most recent trade partner who sent the player to their current owner!
     pids_by_norm_name = {}
     for _pid_k, _p_ctx in player_context.items():
         _nm_k = str(_p_ctx.get('name') or '').strip().lower()
@@ -3068,7 +4138,7 @@ def generate_payload(season: int, week_num: int):
         nm_key = str(p_obj.get('name') or '').strip().lower()
         return pids_by_norm_name.get(nm_key, [])
 
-    for tr in sorted(trades, key=lambda x: int(x.get('week') or 0)):
+    for tr in sorted(trades, key=lambda x: (int(x.get('week') or 0), int(x.get('timestamp_ms') or 0))):
         tr_wk = int(tr.get('week') or 0)
         if tr_wk > week_num + 1:
             continue
@@ -3083,17 +4153,6 @@ def generate_payload(season: int, week_num: int):
                 if player_context[pid_t].get('owner_name') == oa:
                     player_context[pid_t]['acquired_via_trade_week'] = tr_wk
                     player_context[pid_t]['acquired_from_owner'] = ob
-    entering_playoff_odds = (
-        simulate_league_playoff_odds_from_espn(
-            raw_data,
-            week_num - 1,
-            n_sims=4000,
-            use_optimal_weekly_lineups=False,
-            season=season,
-        )
-        if 2 <= week_num <= 14
-        else {}
-    )
     playoff_odds = (
         simulate_league_playoff_odds_from_espn(
             raw_data,

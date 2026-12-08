@@ -122,6 +122,139 @@ def init_trade_tables(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _fetch_activity_trades_244(league_id: str, cookies: dict, season: int) -> List[dict]:
+    """
+    Fetches authoritative executed trades across ALL teams from ESPN's
+    `kona_league_communication` (`ACTIVITY_TRANSACTIONS`, `messageTypeId == 244`).
+    Unlike `mTransactions2`, ESPN does NOT strip `items` for non-commissioner teams here,
+    preventing pairwise roster-diffing hallucinations on multi-hop trade weeks.
+    """
+    if not league_id:
+        return []
+    # Fetch weekly game-window boundaries so timestamps map cleanly to exact fantasy week
+    week_end_ms: Dict[int, int] = {}
+    try:
+        rs = requests.get(
+            f"https://lm-api-reads.fantasy.espn.com/apis/v3/games/ffl/seasons/{season}?view=proTeamSchedules_wl",
+            timeout=10,
+        )
+        if rs.status_code == 200:
+            sp_max: Dict[int, int] = {}
+            for pt in rs.json().get("settings", {}).get("proTeams", []):
+                for sp_str, games in (pt.get("proGamesByScoringPeriod") or {}).items():
+                    try:
+                        sp = int(sp_str)
+                    except Exception:
+                        continue
+                    for g in games:
+                        gd = g.get("date")
+                        if gd:
+                            sp_max[sp] = max(sp_max.get(sp, 0), int(gd))
+            for sp, mx in sp_max.items():
+                week_end_ms[sp] = mx + (4 * 3600 * 1000)
+    except Exception:
+        pass
+
+    def _map_ts_week(ts_ms: int) -> int:
+        if not ts_ms or not week_end_ms:
+            return 1
+        for sp in sorted(week_end_ms.keys()):
+            if ts_ms <= week_end_ms[sp]:
+                return int(sp)
+        return max(week_end_ms.keys())
+
+    url = (
+        f"https://lm-api-reads.fantasy.espn.com/apis/v3/games/ffl/seasons/{season}"
+        f"/segments/0/leagues/{league_id}/communication/?view=kona_league_communication"
+    )
+    topics: List[dict] = []
+    offset = 0
+    try:
+        while offset < 400:
+            flt = {
+                "topics": {
+                    "filterType": {"value": ["ACTIVITY_TRANSACTIONS"]},
+                    "limit": 200,
+                    "limitPerMessageSet": {"value": 25},
+                    "offset": offset,
+                    "sortMessageDate": {"sortPriority": 1, "sortAsc": False},
+                    "sortFor": {"sortPriority": 2, "sortAsc": False},
+                    "filterIncludeMessageTypeIds": {"value": [244]},
+                }
+            }
+            r = requests.get(
+                url,
+                cookies=cookies or {},
+                headers={"x-fantasy-filter": json.dumps(flt)},
+                timeout=12,
+            )
+            if r.status_code != 200:
+                break
+            batch = r.json().get("topics") or []
+            if not batch:
+                break
+            topics.extend(batch)
+            if len(batch) < 200:
+                break
+            offset += len(batch)
+    except Exception:
+        return []
+
+    parsed: List[dict] = []
+    seen_topics = set()
+    for tp in topics:
+        if tp.get("isDeleted"):
+            continue
+        tkey = tp.get("id")
+        if tkey and tkey in seen_topics:
+            continue
+        msgs = [
+            m for m in (tp.get("messages") or [])
+            if m.get("messageTypeId") == 244
+            and not m.get("isDeleted")
+            and m.get("from") is not None
+            and m.get("to") is not None
+            and int(m.get("from")) > 0
+            and int(m.get("to")) > 0
+            and int(m.get("from")) != int(m.get("to"))
+            and m.get("targetId") is not None
+        ]
+        if not msgs:
+            continue
+        tids = sorted({int(m["from"]) for m in msgs} | {int(m["to"]) for m in msgs})
+        if len(tids) != 2:
+            continue
+        items = []
+        seen_mv = set()
+        for m in msgs:
+            ft, tt, pid = int(m["from"]), int(m["to"]), int(m["targetId"])
+            if (ft, tt, pid) in seen_mv:
+                continue
+            seen_mv.add((ft, tt, pid))
+            items.append({"from_team_id": ft, "to_team_id": tt, "player_id": pid})
+        if not items:
+            continue
+        if tkey:
+            seen_topics.add(tkey)
+        ts_ms = int(tp.get("date") or 0)
+        wk = _map_ts_week(ts_ms)
+        sig_tuples = sorted((it["from_team_id"], it["to_team_id"], it["player_id"]) for it in items)
+        sig_hash = hashlib.sha1(json.dumps([ts_ms, sig_tuples]).encode("utf-8"), usedforsecurity=False).hexdigest()[:10]
+        parsed.append({
+            "trade_id": f"{season}_w{wk:02d}_{sig_hash}",
+            "season": season,
+            "trade_week": wk,
+            "effective_week": wk,
+            "team_a_id": tids[0],
+            "team_b_id": tids[1],
+            "process_date_ms": ts_ms,
+            "source": "espn_activity_244",
+            "items": items,
+        })
+    parsed.sort(key=lambda x: (x["trade_week"], x["process_date_ms"], x["trade_id"]))
+    return parsed
+
+
 def _fetch_season_transactions(league_id: str, cookies: dict, season: int, max_sp: int = 16) -> List[dict]:
     """Fetches ESPN `mTransactions2` across scoring periods 1..max_sp in parallel."""
     all_txs: List[dict] = []
@@ -484,14 +617,22 @@ def sync_trades_from_espn(
             ).fetchall():
                 team_owner[int(tid)] = _canon_owner(own, season)
 
-        all_txs = _fetch_season_transactions(league_id, cookies, season, max_sp=16)
-        tx_trades = _extract_executed_trades_from_txs(all_txs, season)
-        for tr in tx_trades:
-            tr["source"] = "espn_tx"
-            tr["effective_week"] = _determine_effective_week(conn, season, tr["trade_week"], tr["items"])
+        activity_trades = _fetch_activity_trades_244(league_id, cookies, season)
+        if activity_trades:
+            for tr in activity_trades:
+                tr["effective_week"] = _determine_effective_week(conn, season, tr["trade_week"], tr["items"])
+            trades = activity_trades
+            tx_trades = activity_trades
+            diff_trades = []
+        else:
+            all_txs = _fetch_season_transactions(league_id, cookies, season, max_sp=16)
+            tx_trades = _extract_executed_trades_from_txs(all_txs, season)
+            for tr in tx_trades:
+                tr["source"] = "espn_tx"
+                tr["effective_week"] = _determine_effective_week(conn, season, tr["trade_week"], tr["items"])
 
-        diff_trades = _discover_roster_diff_trades(conn, season, tx_trades)
-        trades = tx_trades + diff_trades
+            diff_trades = _discover_roster_diff_trades(conn, season, tx_trades)
+            trades = tx_trades + diff_trades
         trades.sort(key=lambda x: (x["trade_week"], x["process_date_ms"], x["trade_id"]))
 
         all_pids = sorted({it["player_id"] for tr in trades for it in tr["items"]})
