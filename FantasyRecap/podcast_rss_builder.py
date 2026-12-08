@@ -171,7 +171,8 @@ def build_rss_xml(
         guid.text = ep["guid"]
         ET.SubElement(item, "pubDate").text = ep["pub_date_rfc2822"]
 
-        ep_url = f"{clean_base}/episodes/{ep['filename']}"
+        rev = int(ep.get("revision", 1) or 1)
+        ep_url = f"{clean_base}/episodes/{ep['filename']}" + (f"?v={rev}" if rev > 1 else "")
         ET.SubElement(
             item,
             "enclosure",
@@ -207,7 +208,7 @@ def _get_gcs_access_token(credentials_path: str = "") -> str:
 
     creds = service_account.Credentials.from_service_account_file(
         cred_file,
-        scopes=["https://www.googleapis.com/auth/devstorage.read_write"],
+        scopes=["https://www.googleapis.com/auth/devstorage.full_control"],
     )
     creds.refresh(GoogleAuthRequest())
     return creds.token
@@ -270,7 +271,7 @@ def sync_rss_to_gcs(
                 bucket,
                 f"episodes/{mp3_filename}",
                 content_type="audio/mpeg",
-                cache_control="public, max-age=31536000",
+                cache_control="public, max-age=3600",
                 credentials_path=credentials_path,
             )
 
@@ -344,15 +345,29 @@ def add_episode_to_rss(
     dur_sec = _probe_duration_seconds(dest_mp3)
     size_bytes = dest_mp3.stat().st_size
     now_utc = datetime.now(timezone.utc)
-    guid = f"bfl-{episode_type}-{season}-week-{week}"
+    base_guid = f"bfl-{episode_type}-{season}-week-{week}"
 
     ep_title = title or f"Week {week} ({season}) — BFL Tuesday Morning Hangover"
     ep_desc = notes or f"Beasts Football League Season {season} Week {week} recap, live swings, and playoff odds."
 
     catalog = load_catalog(catalog_path)
-    catalog = [e for e in catalog if e.get("guid") != guid]
+    prev_matches = [
+        e for e in catalog
+        if (
+            int(e.get("season", -1)) == int(season)
+            and int(e.get("week", -1)) == int(week)
+            and e.get("episode_type") == episode_type
+        )
+        or e.get("guid") == base_guid
+    ]
+    prev_rev = max((int(e.get("revision", 1) or 1) for e in prev_matches), default=0)
+    revision = prev_rev + 1 if prev_matches else 1
+    guid = f"{base_guid}-v{revision}" if revision > 1 else base_guid
+
+    catalog = [e for e in catalog if e not in prev_matches]
     entry = {
         "guid": guid,
+        "revision": revision,
         "season": int(season),
         "week": int(week),
         "episode_type": episode_type,
